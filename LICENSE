@@ -3,7 +3,7 @@ Rusty — Permission Required
 Copyright (c) 2026 Arnav and contributors
 All rights reserved.
 
-1. Permission to use the code
+Permission to use the code
 
 You must obtain prior written permission from the relevant copyright holders
 to copy, use, modify, distribute, sublicense, or sell Rusty's code or
@@ -11,23 +11,7 @@ documentation. Permission covers only the uses expressly approved in writing.
 To request permission, contact the project maintainers through the Rusty
 repository and describe your intended use.
 
-2. No cloning
-
-As a condition of any permission granted under these terms, you may not use
-Rusty's code or documentation as a blueprint to recreate Rusty's distinctive
-design in another project, even if you rewrite the code or change the name.
-This includes the specific way Rusty integrates its version-control workflows
-with its embedded code knowledge graph.
-
-3. Scope
-
-These terms do not claim exclusive rights to general ideas or restrict
-independent development without use of Rusty's code or documentation.
-They do not limit rights granted by applicable law or by an earlier license
-for material released under that license. Separately licensed components
-remain subject to their own licenses.
-
-4. Disclaimer
+Disclaimer
 
 THE CODE AND DOCUMENTATION ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
 KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
