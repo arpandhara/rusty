@@ -14,6 +14,9 @@ use crate::storage::StorageError;
 /// failures from the hook bridge.
 #[derive(Debug, Error)]
 pub enum EngineError {
+    #[error("graph generation I/O failed: {0}")]
+    Generation(#[from] std::io::Error),
+
     #[error(transparent)]
     Storage(#[from] StorageError),
 

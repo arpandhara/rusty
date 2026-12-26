@@ -186,6 +186,169 @@ mod graph_tests {
 
     use kg::{Engine, EngineConfig, status_kg_repository_with_store};
 
+    fn graph_status(repo: &Path) -> serde_json::Value {
+        let out = run_rusty_output(repo, &["graph", "status", "--json"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn mcp_stale(repo: &Path) -> bool {
+        use std::io::Write;
+        let mut child = run_rusty(repo, &["graph", "mcp"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{
+                "_meta":{"io.modelcontextprotocol/protocolVersion":kg::mcp::MODERN_PROTOCOL_VERSION,
+                         "io.modelcontextprotocol/clientCapabilities":{}},
+                "name":"kg_get_overview","arguments":{"format":"json"}
+            }
+        });
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        response["result"]["structuredContent"]["stale"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("{response}"))
+    }
+
+    #[test]
+    fn graph_maintenance_preserves_corrupt_original_and_verifies_recovery() {
+        let repo = super::init_repo();
+        let root = repo.path();
+        write_file(root, "lib.rs", "pub fn committed() {}\n");
+        add_file(root, "lib.rs");
+        commit(root, "initial");
+        let path = root.join(STORE_DIR).join("graph.redb");
+        assert_rusty_ok(root, &["graph", "verify"], "verify");
+        assert_rusty_ok(root, &["graph", "backup"], "backup");
+        let corrupt = b"not a redb database";
+        fs::write(&path, corrupt).unwrap();
+        assert!(
+            !run_rusty_output(root, &["graph", "verify"])
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        write_file(root, "lib.rs", "pub fn dirty() {}\n");
+        assert_rusty_ok(root, &["graph", "rebuild"], "committed rebuild");
+        assert_eq!(fs::read(path.with_extension("redb.bak")).unwrap(), corrupt);
+        assert!(graph_has_symbol(root, "lib.rs", "committed"));
+        assert!(!graph_has_symbol(root, "lib.rs", "dirty"));
+        assert_rusty_ok(root, &["graph", "verify"], "verify replacement");
+        fs::write(&path, corrupt).unwrap();
+        assert_rusty_ok(root, &["graph", "recover"], "recover backup");
+        assert_rusty_ok(root, &["graph", "verify"], "verify recovered");
+        let good = fs::read(&path).unwrap();
+        fs::write(path.with_extension("redb.backup"), corrupt).unwrap();
+        assert!(
+            !run_rusty_output(root, &["graph", "recover"])
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&path).unwrap(), good);
+    }
+
+    #[test]
+    fn manual_hooks_distinguish_worktree_from_committed_blobs_and_reset_policy() {
+        let repo = super::init_repo();
+        let root = repo.path();
+        write_file(root, "lib.rs", "fn first() {}\n");
+        add_file(root, "lib.rs");
+        commit(root, "first");
+        write_file(root, "lib.rs", "fn second() {}\n");
+        add_file(root, "lib.rs");
+        assert_rusty_ok(root, &["--no-graph", "commit", "-m", "second"], "skip hook");
+        assert_eq!(graph_status(root)["stale"], true);
+        assert!(mcp_stale(root));
+        write_file(root, "lib.rs", "fn dirty() {}\n");
+        write_file(root, ".kgignore", "lib.rs\n");
+        assert_rusty_ok(root, &["graph", "hook"], "sync HEAD");
+        assert!(graph_has_symbol(root, "lib.rs", "second"));
+        assert_eq!(graph_status(root)["stale"], false);
+        assert!(!mcp_stale(root));
+        fs::remove_file(root.join(".kgignore")).unwrap();
+        for args in [
+            &["graph", "hook", "--file", "lib.rs"][..],
+            &["graph", "index"],
+        ] {
+            assert_rusty_ok(root, args, "worktree");
+            assert!(graph_has_symbol(root, "lib.rs", "dirty"));
+            let status = graph_status(root);
+            assert_eq!(status["snapshot_kind"], "worktree");
+            assert_eq!(status["stale"], true);
+            assert!(mcp_stale(root));
+            assert!(status["last_commit"].is_null());
+            assert_rusty_ok(root, &["graph", "hook"], "reconcile from disk drift");
+            assert!(graph_has_symbol(root, "lib.rs", "second"));
+        }
+        assert_rusty_ok(
+            root,
+            &["--no-graph", "reset", "--hard", "HEAD~1", "--yes"],
+            "skip reset hook",
+        );
+        assert_eq!(graph_status(root)["stale"], true);
+        assert!(graph_has_symbol(root, "lib.rs", "second"));
+    }
+
+    #[test]
+    fn invalid_blob_removes_symbols_and_exclusion_survives_until_fixed_or_deleted() {
+        let repo = super::init_repo();
+        let root = repo.path();
+        write_file(root, "lib.rs", "fn old() {}\n");
+        add_file(root, "lib.rs");
+        commit(root, "initial");
+        for deleting in [false, true] {
+            fs::write(root.join("lib.rs"), [0xff, 0xfe]).unwrap();
+            add_file(root, "lib.rs");
+            commit(root, "binary source");
+            assert!(!graph_has_symbol(root, "lib.rs", "old"));
+            let excluded = graph_status(root)["excluded_blobs"]["lib.rs"].clone();
+            assert_eq!(excluded.as_str().unwrap().len(), 64);
+            write_file(
+                root,
+                "other.rs",
+                if deleting {
+                    "fn other() {}\n"
+                } else {
+                    "fn extra() {}\n"
+                },
+            );
+            add_file(root, "other.rs");
+            commit(root, "unrelated");
+            let status = graph_status(root);
+            assert_eq!(status["excluded_blobs"]["lib.rs"], excluded);
+            assert_eq!(status["stale"], true);
+            assert_eq!(status["pending_paths"], 0);
+            assert_eq!(status["last_commit"], status["head"]);
+            assert!(
+                !run_rusty_output(root, &["graph", "verify"])
+                    .status
+                    .success()
+            );
+            if deleting {
+                assert_rusty_ok(root, &["rm", "--cached", "lib.rs"], "remove excluded path");
+            } else {
+                write_file(root, "lib.rs", "fn old() {}\n");
+                add_file(root, "lib.rs");
+            }
+            commit(root, "resolve");
+            assert_eq!(graph_status(root)["stale"], false);
+            assert_eq!(graph_has_symbol(root, "lib.rs", "old"), !deleting);
+        }
+    }
+
     /// The graph store is active at `.rusty/kg`.
     fn graph_active(repo: &Path) {
         match status_kg_repository_with_store(repo, Some(Path::new(STORE_DIR))) {
@@ -220,12 +383,18 @@ mod graph_tests {
             },
         )
         .unwrap();
-        engine.graph().find_nodes_by_file(file).iter().any(|index| {
-            engine
-                .graph()
-                .get_node(*index)
-                .is_some_and(|n| n.name() == name)
-        })
+        engine
+            .graph()
+            .unwrap()
+            .find_nodes_by_file(file)
+            .iter()
+            .any(|index| {
+                engine
+                    .graph()
+                    .unwrap()
+                    .get_node(*index)
+                    .is_some_and(|n| n.name() == name)
+            })
     }
 
     #[test]
@@ -1110,9 +1279,9 @@ mod graph_tests {
             .overview(kg::OverviewOptions::default())
             .unwrap()
             .files;
-        drop(reader1);
         let reader2 = kg::Engine::open_readonly(repo.path(), config).unwrap();
         assert!(reader2.query().is_store_backed());
+        assert!(reader1.store().set_stale(true).is_err());
         assert_eq!(
             files1,
             reader2
@@ -1369,8 +1538,8 @@ mod graph_tests {
                 .unwrap()
         );
         assert_eq!(
-            query.export(kg::ExportOptions::default()),
-            fresh_query.export(kg::ExportOptions::default())
+            query.export(kg::ExportOptions::default()).unwrap(),
+            fresh_query.export(kg::ExportOptions::default()).unwrap()
         );
     }
 
@@ -1537,7 +1706,9 @@ mod graph_tests {
         );
         let report: serde_json::Value = serde_json::from_slice(&out.stdout)
             .expect("graph bench --json must emit only valid JSON");
-        assert_eq!(report["schema_version"], 3);
+        assert_eq!(report["schema_version"], 4);
+        assert_eq!(report["hook_batch_files"], serde_json::json!([1, 10, 100]));
+        assert_eq!(report["f4_manifest_equal"], true);
         assert_eq!(report["fixture_files"], 100);
         assert_eq!(report["functions_per_file"], 1);
         assert!(report["graph_nodes"].as_u64().unwrap() > 0);
@@ -1816,10 +1987,22 @@ mod graph_tests {
         )
         .unwrap();
 
+        let candidate = repo.path().join("candidate.json");
+        fs::write(&candidate, "previous").unwrap();
         let rejected = run_rusty_output(
             repo.path(),
-            &[common.as_slice(), &["--baseline", baseline_arg.as_str()]].concat(),
+            &[
+                common.as_slice(),
+                &[
+                    "--baseline",
+                    baseline_arg.as_str(),
+                    "--save-baseline",
+                    "candidate.json",
+                ],
+            ]
+            .concat(),
         );
+        assert_eq!(fs::read_to_string(candidate).unwrap(), "previous");
         assert!(
             !rejected.status.success(),
             "regression gate should fail on a p95 regression"

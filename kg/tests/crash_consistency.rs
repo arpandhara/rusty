@@ -6,7 +6,7 @@
 //! reopened store must contain a whole number of batches and no dangling edges.
 
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kg::{CodeEntityNode, GraphStore, NodeKind, SourceSpan, SymbolUri, WriteBatch};
 
@@ -25,16 +25,28 @@ fn killed_writer_leaves_a_verifiable_store() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "crash_writer_child", "--nocapture"])
         .env(CHILD_ENV, &store_path)
-        .env("RUST_TEST_THREADS", "1")
         .spawn()
         .expect("spawn crash writer");
 
-    std::thread::sleep(Duration::from_millis(200));
+    // Wait for an actual durable write, not a guess at process startup time.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !store_path.with_extension("committed").exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("writer exited before committing its first batch: {status}");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("writer did not commit within 30 seconds");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     child.kill().expect("kill crash writer");
     let _ = child.wait();
 
     let store = GraphStore::open(&store_path).unwrap();
     let report = store.verify().expect("store must verify after a kill");
+    assert!(report.nodes >= BATCH_SIZE, "lost the acknowledged batch");
     assert_eq!(
         report.nodes % BATCH_SIZE,
         0,
@@ -42,7 +54,7 @@ fn killed_writer_leaves_a_verifiable_store() {
         report.nodes
     );
     assert_eq!(report.edges, 0);
-    assert_eq!(report.files, usize::from(report.nodes > 0));
+    assert_eq!(report.files, 1);
 }
 
 #[test]
@@ -52,6 +64,7 @@ fn crash_writer_child() {
         return;
     };
 
+    let path = std::path::Path::new(&path);
     let store = GraphStore::open(path).unwrap();
     let mut batch_index = 0u64;
     loop {
@@ -71,6 +84,9 @@ fn crash_writer_child() {
             batch.put_node(node);
         }
         store.write_batch(&batch).unwrap();
+        if batch_index == 0 {
+            std::fs::write(path.with_extension("committed"), b"ready").unwrap();
+        }
         batch_index = batch_index.wrapping_add(1);
     }
 }

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,15 +65,23 @@ pub fn get_commit(repo_path: &Path, commit_hash: &str) -> Result<Commit> {
 
 pub fn get_commit_details(repo_path: &Path, commit_hash: &str) -> Result<(Commit, CommitMetadata)> {
     crate::path_check::validate_object_hash(commit_hash)?;
-    let commit_path = repo_path.join("objects").join("commits").join(commit_hash);
+    let commit_path =
+        crate::path_check::safe_join(repo_path, &format!("objects/commits/{commit_hash}"))?;
 
     if !commit_path.exists() {
         anyhow::bail!("Commit not found: {}", commit_hash);
     }
 
     let data = fs::read(&commit_path)?;
+    anyhow::ensure!(
+        crate::objects::hash_bytes(&data) == commit_hash,
+        "Corrupt commit object {commit_hash}"
+    );
+    parse_commit(&data, commit_hash)
+}
 
-    let legacy: LegacyCommit = serde_json::from_slice(&data)
+pub(crate) fn parse_commit(data: &[u8], commit_hash: &str) -> Result<(Commit, CommitMetadata)> {
+    let legacy: LegacyCommit = serde_json::from_slice(data)
         .with_context(|| format!("Invalid commit object {}", commit_hash))?;
 
     let mut parents = legacy.parents;
@@ -90,6 +97,10 @@ pub fn get_commit_details(repo_path: &Path, commit_hash: &str) -> Result<(Commit
         parents.push(parent);
     }
 
+    crate::path_check::validate_object_hash(&legacy.tree)?;
+    for parent in &parents {
+        crate::path_check::validate_object_hash(parent)?;
+    }
     let commit = Commit {
         tree: legacy.tree,
         message: legacy.message,
@@ -141,7 +152,7 @@ fn resolve_commit_author(repo_path: &Path) -> Option<String> {
 }
 
 fn read_config_author(repo_path: &Path) -> Option<String> {
-    let config_path = repo_path.join("config");
+    let config_path = crate::path_check::safe_join(repo_path, "config").ok()?;
     let text = fs::read_to_string(config_path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&text).ok()?;
     let user = val.get("user")?;
@@ -178,9 +189,9 @@ fn current_unix_timestamp() -> Option<u64> {
 }
 
 pub fn create_commit(repo_path: &Path, message: String) -> Result<String> {
-    let tree_hash = write_tree(repo_path)?;
+    let _guard = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Commit)?;
 
-    let head_path = repo_path.join("HEAD");
+    let head_path = crate::path_check::safe_join(repo_path, "HEAD")?;
     let head_content = fs::read_to_string(&head_path)?;
 
     let branch = match head_content.strip_prefix("ref: ") {
@@ -190,15 +201,19 @@ pub fn create_commit(repo_path: &Path, message: String) -> Result<String> {
         }
     };
 
-    let branch_path = repo_path.join(branch);
+    crate::state::refs::validate_branch_ref(branch)?;
+    crate::path_check::safe_join(repo_path, branch)?;
 
     // Check for an active merge.
     let merge_head = crate::merge::read_merge_head(repo_path)?;
 
     // If MERGE_STATE exists, enforce all conflicts resolved.
-    if let Some(state) = MergeState::load(repo_path)?
-        && state.has_unresolved_conflicts()
-    {
+    let state = MergeState::load(repo_path)?;
+    anyhow::ensure!(
+        state.as_ref().map(|s| &s.merge_head) == merge_head.as_ref(),
+        "Inconsistent merge state"
+    );
+    if state.is_some_and(|s| s.has_unresolved_conflicts()) {
         anyhow::bail!(
             "Cannot commit: unresolved merge conflicts remain. \
              Resolve them with 'rusty add' first."
@@ -206,38 +221,14 @@ pub fn create_commit(repo_path: &Path, message: String) -> Result<String> {
     }
 
     // Build parent list.
-    let parents: Vec<String> = if let Some(merge_head_hash) = &merge_head {
-        // Merge commit: current HEAD + merge head.
-        let current = if branch_path.exists() {
-            let h = fs::read_to_string(&branch_path)?;
-            let h = h.trim();
-            if h.is_empty() {
-                None
-            } else {
-                Some(h.to_string())
-            }
-        } else {
-            None
-        };
-
-        match current {
-            Some(cur) => vec![cur, merge_head_hash.clone()],
-            None => vec![merge_head_hash.clone()],
-        }
-    } else {
-        // Normal commit: at most one parent.
-        if branch_path.exists() {
-            let hash = fs::read_to_string(&branch_path)?;
-            let hash = hash.trim();
-            if hash.is_empty() {
-                Vec::new()
-            } else {
-                vec![hash.to_string()]
-            }
-        } else {
-            Vec::new()
-        }
-    };
+    let parents: Vec<_> = crate::repository::get_head_commit(repo_path)?
+        .into_iter()
+        .chain(merge_head.clone())
+        .collect();
+    for hash in &parents {
+        crate::objects::verify(repo_path, "commits", hash)?;
+    }
+    let tree_hash = write_tree(repo_path)?;
 
     // Check if there is anything to commit (only for non-merge commits).
     if merge_head.is_none()
@@ -259,31 +250,14 @@ pub fn create_commit(repo_path: &Path, message: String) -> Result<String> {
 
     let data = serde_json::to_vec(&commit)?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-
-    let commit_hash = hex::encode(hasher.finalize());
-
-    let commit_path = repo_path.join("objects").join("commits").join(&commit_hash);
-
-    if !commit_path.exists() {
-        fs::write(&commit_path, &data)?;
-    }
-
-    if let Some(parent) = branch_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    fs::write(&branch_path, &commit_hash)?;
-
-    // Only AFTER successful branch-ref update: remove merge state.
+    let commit_hash = crate::objects::publish(repo_path, "commits", &data)?;
+    let mut tx = crate::state::transaction::Transaction::new(repo_path, "commit");
+    tx.metadata(branch, &commit_hash);
     if merge_head.is_some() {
-        let merge_head_path = repo_path.join("MERGE_HEAD");
-        if merge_head_path.exists() {
-            fs::remove_file(&merge_head_path)?;
-        }
-        MergeState::remove(repo_path)?;
+        tx.remove("MERGE_HEAD");
+        tx.remove("MERGE_STATE");
     }
+    tx.commit()?;
 
     // The commit is durable at this point. A graph failure may therefore
     // return an error only when `kg.required` is set; the commit is never lost.
@@ -314,7 +288,6 @@ mod tests {
         let commits_dir = dir.path().join("objects").join("commits");
         fs::create_dir_all(&commits_dir).unwrap();
 
-        let new_hash = "a".repeat(64);
         let new_json = serde_json::json!({
             "tree": "b".repeat(64),
             "message": "with metadata",
@@ -322,9 +295,10 @@ mod tests {
             "author": "alice",
             "timestamp": 1700000000u64,
         });
-        fs::write(
-            commits_dir.join(&new_hash),
-            serde_json::to_vec(&new_json).unwrap(),
+        let new_hash = crate::objects::publish(
+            dir.path(),
+            "commits",
+            &serde_json::to_vec(&new_json).unwrap(),
         )
         .unwrap();
 
@@ -333,15 +307,15 @@ mod tests {
         assert_eq!(meta.author.as_deref(), Some("alice"));
         assert_eq!(meta.timestamp, Some(1700000000));
 
-        let old_hash = "c".repeat(64);
         let old_json = serde_json::json!({
             "tree": "b".repeat(64),
             "message": "legacy commit",
             "parent": "d".repeat(64),
         });
-        fs::write(
-            commits_dir.join(&old_hash),
-            serde_json::to_vec(&old_json).unwrap(),
+        let old_hash = crate::objects::publish(
+            dir.path(),
+            "commits",
+            &serde_json::to_vec(&old_json).unwrap(),
         )
         .unwrap();
 

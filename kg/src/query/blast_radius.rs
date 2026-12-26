@@ -120,6 +120,9 @@ pub(crate) fn build_source<S: QuerySource>(
         .max_depth
         .clamp(1, depth_cap.min(HARD_MAX_IMPACT_DEPTH));
     let max_nodes = opts.max_nodes.clamp(1, node_cap.min(HARD_MAX_IMPACT_NODES));
+    if roots.len() > max_nodes {
+        return Err(QueryError::BudgetExceeded("impact roots"));
+    }
 
     let allowed = allowed_edges(opts.include_structural);
     let root_set: HashSet<SymbolUri> = roots.iter().cloned().collect();
@@ -156,8 +159,7 @@ pub(crate) fn build_source<S: QuerySource>(
                 .cmp(&a_entry)
                 .then_with(|| a_test.cmp(&b_test))
                 .then_with(|| {
-                    super::neighborhood::rank_edge(b.2)
-                        .cmp(&super::neighborhood::rank_edge(a.2))
+                    super::neighborhood::rank_edge(b.2).cmp(&super::neighborhood::rank_edge(a.2))
                 })
                 .then_with(|| a.1.uri().cmp(b.1.uri()))
         });
@@ -216,7 +218,7 @@ pub(crate) fn build_source<S: QuerySource>(
         root: root_refs
             .first()
             .cloned()
-            .expect("a blast radius always has at least one root"),
+            .ok_or_else(|| QueryError::Storage("missing impact root".into()))?,
         roots: root_refs,
         direct_callers: direct,
         transitive_dependents: transitive,

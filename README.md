@@ -77,7 +77,7 @@
 
 **Rusty** is a from-scratch distributed version control system written in Rust. It implements the primitives you expect from a modern VCS — content-addressed blobs, trees, commits, refs, a staging index, branches, three-way merges, reset, crash recovery, integrity auditing, and a JSON REST remote protocol — and then adds something conventional VCSs do not: a **self-maintaining code knowledge graph** that understands symbols, calls, imports, types, and blast radius across four languages.
 
-Rusty is deliberately transparent. Every object is stored as human-readable JSON or raw bytes, every ref is a file, every index and ref write is atomic, resets are fully journalled, and every error explains what invariant was violated. There is no packfile format, no delta chain, and no hidden database for core history. You can `cat`, `jq`, and `find` your way through a repository.
+Rusty stores objects as JSON or raw bytes and refs as files. You can `cat`, `jq`, and `find` your way through a repository. See [crash safety](#crash-safety-and-the-operation-journal) for the guarantees of each operation and the [release policy](RELEASE.md) for format and toolchain compatibility.
 
 The knowledge graph is **derived state**, not source of truth. It lives beside history under `.rusty/kg`, is rebuilt from the working tree on demand, and is kept in sync by the same lifecycle hooks that write commits and restore checkouts. If the graph fails, your history does not. If you do not want it, one flag turns it off.
 
@@ -113,13 +113,13 @@ The knowledge graph is **derived state**, not source of truth. It lives beside h
 - **Bounded queries:** every traversal has depth, node, and output caps.
 - **Explainable risk:** blast-radius reports include a risk level and the reasons behind it.
 - **Multiple output formats:** compact text, JSON, DOT, Mermaid, Markdown.
-- **Read-only MCP server:** exposes seven task-shaped tools over stdio JSON-RPC 2.0, with no source-code leakage and no write capability.
+- **Read-only MCP server:** exposes seven graph tools over stdio JSON-RPC 2.0.
 
 ### Operational properties
 
 - **No daemon**, no network listener, no system service, no external database.
 - **No shell execution** for remote operations; all HTTP goes through `reqwest`.
-- **No source code returned by MCP** — only symbol metadata and graph structure.
+- **MCP data:** graph structure and indexed metadata, including source-derived signatures and docstrings.
 - **Graceful degradation:** building with `--no-default-features` removes the graph, and every graph entry point reports that it is unavailable.
 - **Panic boundary around graph hooks:** a graph panic can never unwind through a VCS operation.
 
@@ -215,7 +215,7 @@ These appear only when needed:
 
 **Trees.** `rusty write-tree` converts the index into one or more JSON tree objects and prints the root tree hash. A tree maps entry names to blob and subtree hashes. Entry names are validated against traversal and separator attacks before they are written or flattened.
 
-**Commits.** A commit records a root tree hash, a message, and zero or more parent hashes. Rusty currently stores no author, email, or timestamp — commits are structural, not biographical. `rusty commit -m "<message>"` reads the index, writes the tree, creates the commit, and advances the current branch ref.
+**Commits.** A commit records a root tree hash, a message, and zero or more parent hashes. Author and timestamp are optional so older commits remain readable. `rusty commit -m "<message>"` reads the index, writes the tree, creates the commit, and advances the current branch ref.
 
 **Refs and HEAD.** `HEAD` is either symbolic (`ref: refs/heads/main`) or detached (a raw commit hash). Branch tips are plain files under `refs/heads/`; remote-tracking tips live under `refs/remotes/origin/`. A ref file contains exactly one lowercase hex hash.
 
@@ -250,7 +250,7 @@ It records what the next commit will contain, not what is on disk. `rusty status
 
 ### Crash safety and the operation journal
 
-Rusty writes refs, the index, and recovery records atomically: a temporary sibling is written, `fsync`ed, renamed over the destination, and the parent directory is `fsync`ed. Readers therefore see either the old file or the new one, never a truncated one.
+Index saves and branch creation use atomic file replacement: write a temporary sibling, sync the file and rename it into place. Parent-directory sync is best effort on Unix. Commit, checkout, fetch-ref publication, merge and rebase use a repository lock and a separate undo journal (`transactions/active.json`) for multi-file steps. Run `rusty recover operation` to recover an interrupted step. Readers can observe different files at different stages of a step.
 
 Reset can touch the ref, the index, and the working tree in one command, so it adds a full transaction on top of atomic writes:
 
@@ -299,7 +299,7 @@ rusty reset --worktree -- <paths>
 
 ### Platform support
 
-Rusty builds and runs on Linux, macOS, and Windows. The TUI is fully functional on Unix; stdout capture for the TUI's command console is Unix-specific, so non-Unix platforms run backend commands directly without capture. The remote client uses `reqwest` and does not depend on external tools.
+The [release matrix](.github/workflows/ci.yml) verifies Linux x86-64. macOS and Windows are best effort. Stdout capture for the TUI's command console is Unix-specific, so non-Unix platforms run backend commands directly without capture. The remote client uses `reqwest`.
 
 ### Install from source
 
@@ -317,7 +317,7 @@ Cargo installs both `rusty` and `rty` in its bin directory (usually `~/.cargo/bi
 
 ### Build without the knowledge graph
 
-If you only want VCS functionality and do not have a C compiler available for Tree-sitter:
+If you only want VCS functionality without the Tree-sitter parsers:
 
 ```bash
 cargo install --path . --locked --no-default-features
@@ -399,10 +399,11 @@ rusty commit -m "Use a shorter greeting"
 rusty checkout main
 rusty merge feature/greeting
 
-# 6. Export the graph or serve it to an agent
+# 6. Export the graph
 rusty graph export --format mermaid > graph.mmd
-rusty graph mcp
 ```
+
+Run `rusty graph mcp` to serve the graph to an agent over stdio.
 
 The graph is maintained automatically. Editing and committing a file updates the definitions, calls, and imports that changed; checking out a branch re-synchronizes the graph to the restored tree; merging runs the semantic pre-check and then applies the merged path set.
 
@@ -519,18 +520,20 @@ rusty commit -m "Refactor"
 
 | Command | Description |
 |---|---|
-| `rusty diff` | Compare the working tree against `HEAD` (equivalent to `git diff HEAD`). |
+| `rusty diff` | Compare `HEAD` to the working tree, including non-ignored untracked files. |
 | `rusty diff --cached` | Compare the index against `HEAD` (staged changes only). |
 | `rusty diff <commit>` | Compare `<commit>` against the working tree. |
-| `rusty diff <a> <b>` | Compare two commits, branches, or trees directly. |
-| `rusty diff -- <path>...` | Restrict the diff to the given paths or prefixes. |
+| `rusty diff <a> <b>` | Compare revisions, `tree:<64-hex-id>`, `index` or `worktree`. |
+| `rusty diff -- <path>...` | Restrict by repo-relative file, directory or quoted glob. `*` stays within one component; `**` spans directories. |
+
+Files tracked in HEAD or the index remain visible under new ignore rules. A literal directory `src` includes `src/lib.rs`, never `src2/lib.rs`. For example, `rusty diff HEAD~2 team/topic -- 'src/**/*.rs'` compares Rust files using the same revision syntax as other commands. A rename can match either path.
 
 **Output formats** (`--format`, or the shorthands `--json`, `--stat`, and `--numstat`):
 
 ```bash
 rusty diff                                  # unified patch
 rusty diff --format side-by-side            # two-column review view
-rusty diff --json                           # stable schema_version 1 JSON
+rusty diff --json                           # schema_version 2 JSON
 rusty diff --stat                           # per-file diffstat
 rusty diff --numstat                        # added/deleted counts for tooling
 ```
@@ -548,7 +551,9 @@ rusty diff --ignore-whitespace              # omit whitespace-only changes
 rusty diff --semantic                       # definitions + caller impact (graph builds)
 ```
 
-`--semantic` is additive: without the knowledge-graph feature it fails with a clear error, and without an indexed graph it still reports line and definition changes but omits callers. `--find-renames` pairs byte-identical blobs first, then falls back to line similarity.
+`--semantic` requires a graph-enabled build. Definition changes come from the compared files. Callers are included only when the fresh committed graph matches the old tree. `--find-renames` pairs byte-identical blobs first, then falls back to line similarity. `--rename-similarity` accepts 0–100; zero selects exact matches only.
+
+**JSON v2 migration:** `files[].status` describes the operation even for binary content. Check for a non-null `binary` summary instead of comparing `status` with `"Binary"`. NUL or invalid UTF-8 anywhere on either side selects binary output. Each hunk line has a `terminated` flag: append LF to `content` only when true. CR in CRLF remains in `content`. Unified patches mark unterminated lines with `\ No newline at end of file`.
 
 **Semantic output**
 
@@ -678,6 +683,10 @@ rusty recover reset --dry-run
 | Command | Description |
 |---|---|
 | `rusty graph init` | Create the graph store without touching VCS metadata. |
+| `rusty graph verify` | Check graph records, indexes and committed coverage. |
+| `rusty graph backup` | Save an independent verified graph backup. |
+| `rusty graph recover` | Restore a verified backup or a previous generation. |
+| `rusty graph rebuild` | Replace the graph from committed `HEAD`, including when the existing store cannot be opened. |
 | `rusty graph status [--stats] [--json]` | Report whether the store exists and is usable; `--stats` adds node/edge/file counts by kind. |
 | `rusty graph index [--no-ignore]` | Rebuild the graph from the current working tree. |
 | `rusty graph update [--force] <files...>` | Incrementally update one or more files. `--force` bypasses the content-hash gate. |
@@ -959,16 +968,20 @@ Protocol errors use standard JSON-RPC codes plus `-32022 UnsupportedProtocolVers
 | `kg_find_callers` | List direct callers with file and line locations. | `symbol` |
 | `kg_callchain` | Find the shortest call path(s) between two symbols. | `from`, `to` |
 | `kg_diff_impact` | Blast radius for symbols in supplied paths or symbols, aggregated across changed files. | `paths` or `symbols` |
-| `kg_get_symbol` | Look up one symbol's URI, kind, file, span, signature, and docstring. Never returns source code. | `symbol` |
+| `kg_get_symbol` | Look up one symbol's URI, kind, file, span, signature, and docstring. | `symbol` |
 
 **Common parameters**
 
 - `symbol`: full URI, qualified name (`Linker::link`), or unique short name (`link`).
-- `format`: `compact` (default, prompt-friendly) or `json` (programmatic).
+- `format`: `llm` (prompt-friendly), `compact`, or `json` on tools that support formatted output.
 - `depth` / `max_depth`: traversal depth, bounded by tool-specific caps.
-- `max_nodes` / `max_results`: output size bounds.
+- `max_nodes` / `max_results`: output size bounds. For `kg_diff_impact`, unique roots and dependents share one node allowance.
+- `token_budget`: approximate payload budget at four bytes per token; default 4,096 tokens. Smaller pages are tried before returning a byte-limit notice.
+- `if_state`: replay the `state` from a previous result with the **same tool and arguments**, including cursor and format. Changing arguments, graph identity or freshness prevents an `unchanged` response.
 
-**Tool schemas** reject unknown properties (`additionalProperties: false`) and enforce integer minimums and maximums. There are no path-bearing tool arguments in v1.
+For `kg_query_neighborhood` and `kg_blast_radius`, pass `next_cursor` back as `cursor` until it is absent. The server reruns a deterministic bounded query on each call. Restart pagination if the graph changes. `graph_truncated: true` in JSON means the traversal hit its cap; a final page can be truncated without a continuation. Neighborhood edges can reference nodes from earlier pages. Impact files are page-local; risk covers the traversal.
+
+Tool schemas reject unknown properties. `kg_diff_impact.paths` accepts repository-relative paths for lookup in the graph's file index.
 
 ### Client configuration
 
@@ -1009,7 +1022,7 @@ If `kg.store_dir` is customized in `.rusty/config`, use that path instead.
 | `--path` | `.` | Repository root. |
 | `--store-dir` | `.kg` | Store directory, relative to the repository unless absolute. |
 | `--max-nodes` | `200` | Lower the per-response node cap (never above 1,000). |
-| `--format` | `compact` | Default tool output format. |
+| `--format` | `llm` | Default tool output format. |
 | `--log-level` | `info` | Tracing filter; logs go to `stderr`. |
 
 **CLI flags for `rusty graph mcp`**
@@ -1017,7 +1030,7 @@ If `kg.store_dir` is customized in `.rusty/config`, use that path instead.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--max-nodes` | `200` | Lower the per-response node cap. |
-| `--format` | `compact` | Default tool output format (`compact` or `json`). |
+| `--format` | `llm` | Default tool output format (`llm`, `compact` or `json`). |
 
 ### Safety limits
 
@@ -1031,15 +1044,19 @@ If `kg.store_dir` is customized in `.rusty/config`, use that path instead.
 | Callchain paths cap | 5 |
 | Request size cap | 1 MiB |
 | Response size cap | 1 MiB |
-| Tool text payload cap | 768 KiB |
+| Tool payload cap (text and structured data) | 768 KiB |
+| Graph reads per tool call | 100,000 nodes and 100,000 edges |
+| Per lookup | 5,000 indexed nodes or 8,192 adjacent edges |
+| Callchain search | 5,000 visited nodes and 16,384 predecessor candidates |
+| Graph execution deadline | 5 seconds, checked cooperatively |
 
-The effective per-call node cap is `min(tool max_nodes, --max-nodes, 1000)`.
+The effective page size is at most `min(tool max_nodes, --max-nodes, 1000)`. Exhausting a search budget returns a tool error rather than claiming there is no path. Oversized input is drained through the next newline. A bounded queue keeps responses ordered; `notifications/cancelled` targets only pending or active tool IDs.
 
 Additional guarantees:
 
-- The server never writes to the graph, never acquires `.lock`, and never blocks indexing or VCS hooks.
+- The server holds a shared lock during a query, releases it between calls and reports persistent writer contention as retryable.
 - It refuses to start unless the repository, manifest, and `graph.redb` exist and validate. It never creates a store.
-- It never reads or returns source-code contents.
+- Responses can include indexed paths, names, source locations, signatures and docstrings. `kg_get_symbol` labels signature and docstring text as untrusted, filters controls and limits those fields to 256 and 512 characters respectively. Structured graph reports can also contain indexed symbol fields.
 - Store paths, environment variables, and stack traces go to `stderr`, never into protocol messages.
 - The store is treated as untrusted and validated by the storage codec on load.
 - No network listener, no shell, no daemon.
@@ -1170,8 +1187,9 @@ Rusty has three test surfaces: VCS unit/integration tests, knowledge-graph tests
 ### Automated tests
 
 ```bash
-# All Rusty targets
-cargo test
+# Rusty, both supported feature sets
+cargo test --locked --no-fail-fast
+cargo test --locked --no-fail-fast --no-default-features
 
 # Shared CLI and cross-command integration
 cargo test --lib
@@ -1185,7 +1203,7 @@ cargo test reset::tests
 cargo test -- --nocapture
 
 # Knowledge-graph crate
-cargo test --manifest-path kg/Cargo.toml
+cargo test --locked --no-fail-fast --manifest-path kg/Cargo.toml
 ```
 
 The suites use `tempfile` for isolated repositories and stores. Coverage includes:
@@ -1210,22 +1228,25 @@ The suites use `tempfile` for isolated repositories and stores. Coverage include
 
 ### Manual and end-to-end testing
 
-The guides in a source checkout cover every command with expected output and failure modes (the `md/` directories are intentionally gitignored and ship with the working tree rather than the published Git history):
+CI executes the quick starts in both READMEs and the [diff guide's JSON contract](md/RUSTY_DIFF_MANUAL_TESTING.md#11-json-contract-checks) in temporary directories. To run them locally from the root:
 
-- `md/RUSTY_MANUAL_TESTING.md` — every `rusty` command, including a local mock backend.
-- `md/KG_INTEGRATION_TESTING.md` — graph-in-Rusty integration, hooks, merge semantics, and cross-checks against `kg`.
-- `kg/md/TESTING_GUIDE.md` — parser, storage, resolver, query, and MCP verification.
-- `kg/md/MCP_MANUAL_TESTING.md` — scripted MCP sessions.
+```bash
+cargo build --locked --bins
+cargo build --locked --manifest-path kg/Cargo.toml --bin kg
+python3 scripts/check_examples.py
+```
+
+The [release checklist](RELEASE.md) includes the full locked test matrix, dependency checks and release benchmark procedure.
 
 ### Benchmarks as tests
 
-Criterion benchmarks are tracked rather than blocking on every pull request. CI compiles and smoke-runs them; release and nightly runs are the enforcement point.
+Run the Criterion workloads locally. For a fixture and correctness smoke check without timing, use `cargo test --locked --manifest-path kg/Cargo.toml --bench indexing --bench query`.
 
 ```bash
 cd kg
-cargo bench --bench indexing -- --quick
-cargo bench --bench query -- --quick
-cargo run --release --example phase8_memory
+cargo bench --locked --bench indexing -- --quick
+cargo bench --locked --bench query -- --quick
+cargo run --locked --release --example phase8_memory
 ```
 
 ---
@@ -1237,10 +1258,10 @@ Baseline from `kg/md/PHASE_8_PERFORMANCE.md`, measured on a low-power two-core A
 | Benchmark | Target | Measured | Status |
 |---|---:|---:|---|
 | Cold index, ~10k LOC | < 1.5 s | **329 ms** | ✅ |
-| Incremental update, one function body | < 8 ms | **16.7 ms** | ❌ missed |
+| Incremental update, 25 functions replaced by one (historical fixture) | < 8 ms | **16.7 ms** | ❌ missed |
 | Hash-gated no-op | < 500 µs | **18.1 µs** | ✅ |
 | 2-hop neighborhood, 5k nodes | < 300 µs | **87.5 µs** | ✅ |
-| Blast radius, 1k impacted | < 5 ms | **1.15 ms** | ✅ |
+| Blast radius, 424 impacted (1k cap) | < 5 ms | **1.15 ms** | ✅ |
 | Overview, 500 files | < 20 ms | **3.77 ms** | ✅ |
 | Peak heap, ~50k LOC | < 30 MiB | **53.2 MiB** | ❌ missed |
 
@@ -1248,14 +1269,14 @@ Baseline from `kg/md/PHASE_8_PERFORMANCE.md`, measured on a low-power two-core A
 
 Two budgets are documented misses:
 
-- **Incremental update** at 16.7 ms versus an 8 ms target. The update path is correct and atomic; the follow-up work is reducing re-resolution overhead.
+- **Incremental update** at 16.7 ms versus an 8 ms target. The corrected fixture alternates one return value while retaining all 25 functions. Remeasure before comparing it to that target.
 - **Peak heap** at 53.2 MiB versus a 30 MiB target for ~50k LOC. The graph is bounded and released after indexing, but in-memory resolution structures dominate peak usage.
 
 These are tracked, not hidden. The benchmark suite exists so regressions are visible and the misses can be closed with evidence.
 
 ### `rusty graph bench` (isolated, reproducible suite)
 
-`rusty graph bench` builds a deterministic synthetic repository under a temporary directory and never mutates the repository it is invoked from. With `--repo PATH` it instead indexes an existing repository into an isolated temporary store and benchmarks that repository's real files, symbols, calls, and rendered query outputs; the inspected repository is never modified. Schema v3 (synthetic) reports one latency distribution (`p50_ms`, `p95_ms`, `p99_ms`, `samples`, `ops_per_sample`) per operation plus equivalence checks, per-workload memory measurements, and a combined latency + token-usage matrix across query tasks and output formats. Whole-repository mode emits schema v1.
+`rusty graph bench` builds a deterministic synthetic repository in a temporary directory. With `--repo PATH` it instead indexes an existing repository into an isolated temporary store and benchmarks its real files, symbols, calls, and rendered query outputs. Synthetic schema v4 reports `p50_ms`, `p95_ms`, `p99_ms`, `stddev_ms`, `samples`, and `ops_per_sample`. When an operation is batched, percentiles and standard deviation describe the per-operation averages of the timed batches. Rebuild, merge and catch-up now use the full requested sample count. Whole-repository mode emits schema v1.
 
 ```bash
 rusty graph bench --files 1000 --functions 3 --iterations 5 --warmup 2
@@ -1271,45 +1292,33 @@ rusty graph bench --repo . --iterations 20 --warmup 5 --json > repo-bench.json
 | `--functions` | `3` | Functions per synthetic file. |
 | `--iterations` / `--warmup` | `5` / `2` | Measured and warmup samples; timing-sensitive workloads batch multiple operations per sample. |
 | `--chunk-size` | `64` | Files per atomic rebuild chunk for the F3 comparison. |
-| `--baseline PATH` | — | Compare current p95 latencies and token counts against a saved schema-v3 report. |
-| `--save-baseline PATH` | — | Write the current report as a reusable baseline. |
+| `--baseline PATH` | — | Compare current p95 latencies and token counts against a saved schema-v4 report. |
+| `--save-baseline PATH` | — | Publish a validated report atomically. Must be distinct from the input baseline, including links and path aliases. |
 | `--max-regression-pct PCT` | `5` | Reject p95 regressions above this threshold (exit code is nonzero). |
 | `--waive METRIC=REASON` | — | Document an accepted regression; repeated waivers are recorded in the report. |
 | `--json` | — | Emit only the machine-readable report. |
 
 What the suite measures directly, with the invariant that guards each optimization:
 
-- **Fixed hook workload (F8):** alternates between two revisions that preserve the same symbols for 1, 10, and 100 files (`update_file_content` semantics), so the graph does not grow across samples; `hook_graph_stable` verifies node/edge/file counts and store integrity.
+- **Fixed hook workload (F8):** alternates two revisions that preserve the same symbols for up to 1, 10, and 100 files. `hook_batch_files` gives the actual counts. Each sample must update those files; `hook_graph_stable` checks node/edge/file counts and store integrity.
 - **Lazy store-backed reads (F5):** measures read-only `Engine::open_readonly` cold open, first lazy query, store-backed neighborhood/impact/overview queries (`query_store_backed`, `query_graph_loaded_after == false`), and eager writer open (`eager_open_ms`). `query_store_equivalence` renders the store-backed and in-memory query results to identical JSON.
 - **Streaming export (F2):** compares `export_to_writer` (`export_json_ms`) with materialized report rendering (`export_materialized_json_ms`) for the same options; `export_bytes_equal` checks byte length and SHA-256 parity.
 - **Persistent indices vs scans (F1):** times `nodes_for_file` and `edges_touching_file` against full store scans (`f1_node_speedup`, `f1_edge_speedup`) after comparing indexed versus scan results on multiple files (`f1_nodes_equivalent`, `f1_edges_equivalent`, `f1_store_verified`).
 - **Chunked rebuild (F3):** runs full rebuilds with `--chunk-size` and with a single batch, comparing `p95` latency, isolated peak RSS, verification counts, and a deterministic graph digest (`f3_graph_equal`).
-- **Multi-chunk catch-up (F4):** creates a commit gap with deletions, additions, and modifications, then drains a stale cursor through bounded hook invocations. It reports `f4_catchup_ms`, `f4_catchup_invocations`, and proves the caught-up graph matches a full rebuild (`f4_graph_equal`).
+- **Multi-chunk catch-up (F4):** exercises deletions, additions, signature changes and cross-file calls, then drains a stale cursor through bounded hook invocations. `f4_graph_equal` compares full ordered records against a rebuild. `f4_manifest_equal` compares both stores' file hashes against the target commit.
 - **Encoding (F6):** reads `GraphStore::encoding_stats()` directly, reporting raw codec bytes, `KGZ1`-encoded bytes, compressed record counts, compression ratio, and file-index presence (`encoding`). This is separate from `store_bytes`, which includes redb overhead and an empty-database floor.
 - **Cross-commit parse cache (F7):** compares uncached symbol extraction (`parse_cache_uncached_ms`) with a warmed `SymbolParseCache` (`parse_cache_cached_ms`), reporting hits/misses and symbol equality (`parse_cache_equivalence`).
 - **Merge pre-check:** times `run_precheck` on a fixture whose side branches overlap paths so the cross-tree parse cache is exercised (`merge_precheck_ms`).
 - **Isolated peak RSS:** memory-sensitive workloads each run in a fresh subprocess and report their own `VmHWM`/`getrusage` peak under `isolated_peak_rss` (`hook`, `query_store`, `query_eager`, `export_stream`, `export_materialized`, `f1_indices`, `rebuild_chunked`, `rebuild_single`, `f4_catchup`, `merge_precheck`, `token_queries`). Top-level `peak_rss_bytes` is kept only as a diagnostic process-wide value.
 - **Combined latency + token usage (`token_queries`):** runs the 4 core store-backed queries (`overview`, `neighborhood`, `impact`, `callchain`) across all 4 agent/human formats (`compact`, `llm`, `json`, `markdown`) with `RenderOptions::default()`, reporting warm query+render latency, cold open+query+render latency, exact output bytes/chars/lines, deterministic token estimate (`bytes.div_ceil(4)` via `kg::query::estimate_tokens`), render SHA-256 determinism, and expected symbol presence. Each task is compared against an oracle raw-source lower bound derived from the exact files containing the query's answer (plus timed raw file reads).
 
-The baseline gate compares every latency metric's `p95_ms` (including `token_<task>_<format>_warm_ms` and `token_<task>_<format>_cold_ms`) and every token count (`token_<task>_<format>_tokens`) against the saved report and fails when any metric exceeds `--max-regression-pct` unless a matching `--waive METRIC=REASON` is supplied. The JSON report includes `comparison.passed`, `failed_metrics`, `token_comparisons`, and the recorded waiver reasons. Schema mismatches are rejected, so regenerate a baseline after changing the report format. On small fixtures, noise-sensitive metrics can exceed 5%; prefer the default 1000-file fixture for release baselines and document any waiver explicitly.
+The baseline gate requires matching workload IDs, fixture and graph dimensions, chunking, query targets, and sampling policies. It rejects failed equivalence checks on either side before comparing p95 latency and token counts. `--waive METRIC=REASON` applies only to individual performance regressions. The JSON report includes `comparison.passed`, `failed_metrics`, `token_comparisons`, and waiver reasons. Regenerate v3 baselines with v4. For release measurements, use the same idle host and build profile, increase `--iterations` (for example, 20), and inspect variability before setting thresholds.
 
 **Whole-repository mode (`--repo PATH`, schema v1).** This mode discovers the repository's source files using the same ignore rules as indexing, indexes them into a temporary `.redb` store (verified node/edge/file counts), and records full-index latency as `index_repository_ms`. It selects one `overview` target plus deterministic cohorts of real callables for `neighborhood`, `impact`, and reachable `callchain` workloads, spread across URI-sorted repository symbols and identified by exact `sym://` URIs in `task_targets`. Each `(task, format)` entry aggregates all targets for that task (`queries` gives the target count): `warm_query_render_ms` times individual query+render calls on a warm store-backed engine, and `cold_open_query_render_ms` times a fresh read-only engine open plus query+render per sample. Both report p50/p95/p99 with one operation per sample (samples = `queries * iterations`), so tail percentiles reflect individual query latency rather than batched averages. Output metrics include exact bytes/chars/lines, `estimated_tokens` using the documented `bytes.div_ceil(4)` estimator (not a model-specific tokenizer), render SHA-256, determinism, expected-symbol presence, JSON schema validity (applicable to `json`; true by definition for other formats), and an oracle raw-source baseline for the exact files needed to answer each target (`oracle_files` counts per-target reads; `oracle_unique_files` is their union). `repo_raw_bytes`/`repo_raw_tokens` cover all discovered source files. `peak_rss_bytes` is the isolated worker's peak RSS. Whole-repository mode does not support `--baseline`, `--save-baseline`, or `--waive`; use the synthetic suite for p95 regression gates. On hybrid-core or noisy desktop hosts, pin the process to one core (for example `taskset -c 1 rusty graph bench --repo . --iterations 30 --warmup 5 --json`) so p95/p99 tails are not distorted by cross-core migration or background load.
 
 ### `rusty diff` vs `git diff`
 
-`benchmarks/diff/run_benchmark.py` builds isolated Rusty and Git repositories for five shapes (small worktree, many unchanged files, one large file, rename-heavy, and mixed commit ranges), then reports median warm-cache wall time and `--numstat` parity.
-
-Measured on the same two-core AMD A9-9420 host, release profile, graph disabled (`RUSTY_KG=0`), five runs per tool:
-
-| Scenario | `rusty diff` | `git diff` | Ratio |
-|---|---:|---:|---:|
-| 40 files, 4 edited | 5.1 ms | 3.7 ms | 0.72× |
-| 1,500 files, 8 edited (commit range) | 10.8 ms | 4.8 ms | 0.44× |
-| One 60k-line file, 120 edits | 64.4 ms | 53.3 ms | 0.83× |
-| 30 renames in 120 files | 10.4 ms | 6.0 ms | 0.58× |
-| 300 files (commit range) | 6.0 ms | 5.1 ms | 0.85× |
-
-Ratios above `1.00×` favor Rusty. On this low-core host Git's C implementation wins raw wall time; Rusty's phase-4 gains are the semantic layer, stable JSON, side-by-side output, and a reusable IR rather than a startup-time victory. The large-file number reflects a real fix: Myers now stores only live diagonals (`O(D²)` trace cells) instead of a full `O(D · (N + M))` snapshot, cutting that scenario from 297 ms to 64 ms.
+The [diff benchmark](benchmarks/diff/README.md) validates each tool's per-path line counts and rename pairs against the expected changes **before timing**. Eight scenarios cover worktree and commit comparisons, path filtering, exact and edited renames, a 60,000-line file, and unique patience anchors. Run `python3 benchmarks/diff/run_benchmark.py --repeats 7` after a release build. The [latest report](benchmarks/diff/results/latest.json) includes individual warm-cache timings, medians, peak RSS, and tool identity. A ratio above `1.00×` favors Rusty.
 
 ---
 
@@ -1385,14 +1394,14 @@ Rusty's trust boundary is the repository and the remote server. The codebase app
 
 ### Other properties
 
-- **Atomic writes** prevent truncated refs, indexes, and journals.
+- **Atomic replacement** protects individual index saves, branch creation and journal updates. See [crash safety](#crash-safety-and-the-operation-journal) for multi-file recovery.
 - **Checksums** on backups prevent restoring corrupted data.
 - **Hash verification** on unmarked downloads rejects content that does not match its claimed hash.
 - **Advisory locking** serializes reset and recovery operations.
 - **No shell execution** for remote operations; all HTTP uses `reqwest`.
 - **Credential permissions** are `0600` on Unix.
 - **Recovery refuses to overwrite** files it cannot prove it owns.
-- **MCP is read-only** and never returns source code.
+- **MCP is read-only** and can return source-derived symbol metadata.
 
 ---
 

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -104,30 +103,22 @@ fn write_node(node: &Node, repo_path: &Path) -> Result<String> {
 
             let data = serde_json::to_vec(&tree)?;
 
-            let mut hasher = Sha256::new();
-            hasher.update(&data);
-
-            let hash = hex::encode(hasher.finalize());
-
-            let tree_path = repo_path.join("objects").join("trees").join(&hash);
-
-            if !tree_path.exists() {
-                fs::write(&tree_path, &data)?;
-            }
-
-            Ok(hash)
+            crate::objects::publish(repo_path, "trees", &data)
         }
     }
 }
 
 pub fn write_tree(repo_path: &Path) -> Result<String> {
     let index = Index::load(repo_path)?;
+    write_index_tree(repo_path, &index)
+}
 
-    let root = build_tree(&index);
-
-    let root_hash = write_node(&root, repo_path)?;
-
-    Ok(root_hash)
+pub fn write_index_tree(repo_path: &Path, index: &Index) -> Result<String> {
+    index.validate()?;
+    for entry in index.entries.values() {
+        crate::objects::verify(repo_path, "blobs", &entry.blob_hash)?;
+    }
+    write_node(&build_tree(index), repo_path)
 }
 
 pub fn load_tree_files(repo_path: &Path, tree_hash: &str) -> Result<BTreeMap<String, String>> {
@@ -142,15 +133,21 @@ fn collect_tree_files(
     prefix: &str,
     files: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let tree_path = repo_path.join("objects").join("trees").join(tree_hash);
+    path_check::validate_object_hash(tree_hash)?;
+    let tree_path = path_check::safe_join(repo_path, &format!("objects/trees/{tree_hash}"))?;
     if !tree_path.exists() {
         anyhow::bail!("Tree object not found: {}", tree_hash);
     }
 
     let data = fs::read(&tree_path)?;
+    anyhow::ensure!(
+        crate::objects::hash_bytes(&data) == tree_hash,
+        "Corrupt tree object {tree_hash}"
+    );
     let tree: Tree = serde_json::from_slice(&data)
         .with_context(|| format!("Invalid tree object {}", tree_hash))?;
 
+    let mut names = std::collections::HashSet::new();
     for entry in tree.entries {
         // Tree entry names come from downloaded tree objects (remote data).
         // They are joined onto the repository root by checkout/merge, so a
@@ -158,6 +155,11 @@ fn collect_tree_files(
         // before any consumer ever builds a path from it (AUDIT finding 2).
         path_check::validate_component(&entry.name)
             .with_context(|| format!("invalid tree entry name in tree object {}", tree_hash))?;
+        path_check::validate_worktree_path(&entry.name)?;
+        path_check::validate_object_hash(&entry.object_hash)?;
+        if !names.insert(entry.name.clone()) {
+            anyhow::bail!("Duplicate tree entry '{}'", entry.name);
+        }
 
         let relative_path = if prefix.is_empty() {
             entry.name.clone()
@@ -192,6 +194,7 @@ fn collect_tree_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     // ------------------------------------------------------------------

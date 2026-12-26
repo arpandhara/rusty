@@ -16,6 +16,8 @@ pub const DEFAULT_CALLCHAIN_DEPTH: usize = 8;
 pub const DEFAULT_CALLCHAIN_PATHS: usize = 1;
 pub const HARD_MAX_CALLCHAIN_DEPTH: usize = 32;
 pub const HARD_MAX_CALLCHAIN_PATHS: usize = 5;
+const MAX_VISITED: usize = 5_000;
+const MAX_PREDECESSORS: usize = 16_384;
 
 /// Options for a callchain query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +112,7 @@ pub(crate) fn build_source<S: QuerySource>(
     let mut predecessors: Predecessors = HashMap::new();
     let mut queue: VecDeque<(SymbolUri, usize)> = VecDeque::new();
     let mut found_depth: Option<usize> = None;
+    let mut remaining = MAX_PREDECESSORS;
 
     distances.insert(from.clone(), 0);
     queue.push_back((from.clone(), 0));
@@ -132,15 +135,32 @@ pub(crate) fn build_source<S: QuerySource>(
 
             match existing {
                 None => {
+                    if distances.len() == MAX_VISITED {
+                        return Err(QueryError::BudgetExceeded("visited nodes"));
+                    }
                     distances.insert(neighbor.clone(), next_depth);
-                    add_predecessor(source, &mut predecessors, &current, &neighbor, &edge)?;
+                    add_predecessor(
+                        source,
+                        &mut predecessors,
+                        &current,
+                        &neighbor,
+                        &edge,
+                        &mut remaining,
+                    )?;
                     if &neighbor == to {
                         found_depth = Some(next_depth);
                     }
                     queue.push_back((neighbor, next_depth));
                 }
                 Some(value) if value == next_depth => {
-                    add_predecessor(source, &mut predecessors, &current, &neighbor, &edge)?;
+                    add_predecessor(
+                        source,
+                        &mut predecessors,
+                        &current,
+                        &neighbor,
+                        &edge,
+                        &mut remaining,
+                    )?;
                 }
                 Some(_) => {}
             }
@@ -156,8 +176,14 @@ pub(crate) fn build_source<S: QuerySource>(
         });
     };
 
-    let (paths, exhausted) =
-        reconstruct(source, from, to, target_depth, &predecessors, max_paths)?;
+    for bucket in predecessors.values_mut() {
+        bucket.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.kind.as_str().cmp(right.1.kind.as_str()))
+        });
+    }
+    let (paths, exhausted) = reconstruct(source, from, to, target_depth, &predecessors, max_paths)?;
     let truncated = !exhausted;
 
     Ok(CallchainReport {
@@ -175,7 +201,11 @@ fn add_predecessor<S: QuerySource>(
     from: &SymbolUri,
     to: &SymbolUri,
     edge: &crate::model::CodeEdge,
+    remaining: &mut usize,
 ) -> Result<(), QueryError> {
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or(QueryError::BudgetExceeded("predecessors"))?;
     if source.get_node(from)?.is_none() || source.get_node(to)?.is_none() {
         return Ok(());
     }
@@ -187,12 +217,6 @@ fn add_predecessor<S: QuerySource>(
         return Ok(());
     }
     bucket.push((from.clone(), edge));
-    bucket.sort_by(|left, right| {
-        left.0
-            .as_str()
-            .cmp(right.0.as_str())
-            .then_with(|| left.1.kind.as_str().cmp(right.1.kind.as_str()))
-    });
     Ok(())
 }
 
@@ -206,45 +230,35 @@ fn reconstruct<S: QuerySource>(
     predecessors: &Predecessors,
     max_paths: usize,
 ) -> Result<(Vec<CallchainPath>, bool), QueryError> {
-    let mut stack: Vec<(SymbolUri, Vec<SymbolUri>, Vec<SubgraphEdge>)> =
-        vec![(to.clone(), vec![to.clone()], Vec::new())];
+    // DFS stores one cursor per level, not one cloned path per sibling.
+    let mut stack = vec![(to, 0usize)];
+    let mut edges_rev = Vec::new();
     let mut paths: Vec<CallchainPath> = Vec::new();
 
-    while let Some((current, nodes_rev, edges_rev)) = stack.pop() {
-        if &current == from {
-            let mut symbols: Vec<SymbolRef> = Vec::with_capacity(nodes_rev.len());
-            for idx in nodes_rev.iter().rev() {
-                symbols.push(from_node(source, idx)?);
+    while let Some(&(current, next)) = stack.last() {
+        if current == from {
+            if paths.len() == max_paths {
+                return Ok((paths, false));
             }
-            let mut edges = edges_rev;
-            edges.reverse();
-            // Defensive: keep the path bounded even if a malformed graph
-            // produced a longer predecessor chain.
-            if symbols.len() <= target_depth + 1 {
-                symbols.shrink_to_fit();
-                paths.push(CallchainPath { symbols, edges });
-            }
-            if paths.len() >= max_paths {
-                return Ok((paths, stack.is_empty()));
-            }
+            let symbols = stack
+                .iter()
+                .rev()
+                .map(|(uri, _)| from_node(source, uri))
+                .collect::<Result<_, _>>()?;
+            let edges = edges_rev.iter().rev().cloned().collect();
+            paths.push(CallchainPath { symbols, edges });
+        } else if stack.len() <= target_depth
+            && let Some((pred, edge)) = predecessors
+                .get(current)
+                .and_then(|bucket| bucket.get(next))
+        {
+            stack.last_mut().unwrap().1 += 1;
+            stack.push((pred, 0));
+            edges_rev.push(edge.clone());
             continue;
         }
-
-        if nodes_rev.len() > target_depth {
-            continue;
-        }
-
-        if let Some(bucket) = predecessors.get(&current) {
-            // Reverse so the earliest predecessor is explored first, matching
-            // the deterministic sort order when the stack is popped.
-            for (pred, edge) in bucket.iter().rev() {
-                let mut next_nodes = nodes_rev.clone();
-                next_nodes.push(pred.clone());
-                let mut next_edges = edges_rev.clone();
-                next_edges.push(edge.clone());
-                stack.push((pred.clone(), next_nodes, next_edges));
-            }
-        }
+        stack.pop();
+        edges_rev.pop();
     }
 
     Ok((paths, true))
@@ -271,6 +285,31 @@ mod tests {
         f.edge(&entry, &load, EdgeKind::Calls);
         f.edge(&load, &save, EdgeKind::Calls);
         (f, entry, load, save)
+    }
+
+    #[test]
+    fn wide_layers_exhaust_predecessors_instead_of_claiming_no_path() {
+        let mut f = Fixture::new("wide");
+        let start = f.add("a.rs", None, "start", NodeKind::Function, 1);
+        let end = f.add("a.rs", None, "end", NodeKind::Function, 2);
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for i in 1..=128 {
+            let node = f.add("l.rs", None, &format!("l{i}"), NodeKind::Function, i);
+            f.edge(&start, &node, EdgeKind::Calls);
+            left.push(node);
+            right.push(f.add("r.rs", None, &format!("r{i}"), NodeKind::Function, i));
+        }
+        for a in &left {
+            for b in &right {
+                f.edge(a, b, EdgeKind::Calls);
+            }
+        }
+        let engine = crate::query::QueryEngine::new(&f.graph, Default::default());
+        assert!(matches!(
+            engine.callchain(start.as_str(), end.as_str(), Default::default()),
+            Err(QueryError::BudgetExceeded("predecessors"))
+        ));
     }
 
     fn run(

@@ -107,18 +107,19 @@ pub fn run_reset(repo: &Repository, request: &ResetRequest) -> Result<()> {
     // 1. Validate the argument combination before touching repository state.
     validate_request(request)?;
 
-    // 2. Complete or undo any interrupted operation from a previous process.
-    //    This happens even for `--dry-run`: planning against a half-applied
-    //    index/worktree would be misleading.
-    if let Some(outcome) = recover_if_needed(repo)? {
+    // Previews refuse a pending journal rather than running recovery.
+    let preview = request.dry_run || request.json;
+    if !preview && let Some(outcome) = recover_if_needed(repo)? {
         eprintln!("Recovery: {}.", outcome);
     }
 
     // 3. Lock first, then plan, so the preview and the confirmed plan describe
     //    exactly the state the applier will see. For preview-only modes the
     //    lock is released when this function returns.
-    let _lock = repo.lock()?;
-    cleanup_orphan_operation_dirs(repo, None)?;
+    let _lock = crate::state::lock::begin(&repo.rusty_dir, crate::state::lock::Mutation::Reset)?;
+    if !preview {
+        cleanup_orphan_operation_dirs(repo, None)?;
+    }
 
     // 4. Preview-only modes never mutate state.
     if request.dry_run || request.json {

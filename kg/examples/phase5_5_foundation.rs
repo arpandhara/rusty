@@ -54,13 +54,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert!(engine.store_path().ends_with(".rusty/kg/graph.redb"));
     assert!(
         engine
-            .graph()
+            .graph()?
             .find_nodes_by_file("src/ignored.rs")
             .is_empty()
     );
     assert!(
         engine
-            .graph()
+            .graph()?
             .find_nodes_by_file("src/tool_copy.rs")
             .is_empty()
     );
@@ -74,14 +74,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(removal.status, FileStatus::Removed);
     assert!(engine.stored_hash("src/lib.rs")?.is_none());
     let files = engine.store().verify()?.files;
-    let nodes = engine.graph().node_count();
-    let edges = engine.graph().edge_count();
+    let nodes = engine.graph()?.node_count();
+    let edges = engine.graph()?.edge_count();
 
     // 4. Dropping the engine releases the advisory lock; the store reopens.
     drop(engine);
     let reopened = Engine::open_with_config(&workdir, config)?;
     assert_eq!(reopened.store().verify()?.files, files);
-    assert_eq!(reopened.graph().node_count(), nodes);
+    assert_eq!(reopened.graph()?.node_count(), nodes);
 
     println!(
         "Phase 5.5 foundation smoke test passed. Files={files} nodes={nodes} edges={edges} imports={} returns={}",

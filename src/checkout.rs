@@ -3,66 +3,29 @@ use std::fs;
 use std::path::Path;
 
 use crate::commit::get_commit;
-use crate::index::Index;
-use crate::merge;
+use crate::path_check::safe_join;
+use crate::state::transaction::Transaction;
 use crate::tree::load_tree_files;
 
 pub fn checkout(repo_path: &Path, branch: &str) -> Result<()> {
-    // ── Block checkout during active merge ─────────────────────────────
-    if merge::is_merge_in_progress(repo_path) {
-        anyhow::bail!(
-            "Merge in progress. Commit the merge or abort it first \
-             (rusty merge --abort)."
-        );
-    }
+    let _lock = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Normal)?;
 
-    // Capture the current commit before HEAD is rewritten. The graph hook uses
-    // it only as the fallback base when no `last_commit` cursor exists.
+    // Unborn HEAD has an empty tree. Any entries in its index are staged.
     let old_head = crate::repository::get_head_commit(repo_path)?;
 
-    let local_branch_path = repo_path.join("refs").join("heads").join(branch);
-
-    let remote_branch_path = repo_path
-        .join("refs")
-        .join("remotes")
-        .join("origin")
-        .join(branch);
-
-    let branch_path;
-
-    // ------------------------------------------------------------
-    // 1. Local branch exists
-    // ------------------------------------------------------------
-
-    if local_branch_path.exists() {
-        branch_path = local_branch_path;
-    }
-    // ------------------------------------------------------------
-    // 2. Local branch doesn't exist, but remote branch exists
-    // ------------------------------------------------------------
-    else if remote_branch_path.exists() {
-        let commit_hash = fs::read_to_string(&remote_branch_path)?.trim().to_string();
-
-        if commit_hash.is_empty() {
-            anyhow::bail!("Remote branch 'origin/{}' has no commits", branch);
+    let local_ref = format!("refs/heads/{branch}");
+    crate::state::refs::validate_branch_ref(&local_ref)?;
+    let local_branch_path = safe_join(repo_path, &local_ref)?;
+    let tracking = !local_branch_path.try_exists()?;
+    let branch_path = if tracking {
+        let remote = safe_join(repo_path, &format!("refs/remotes/origin/{branch}"))?;
+        if !remote.try_exists()? {
+            anyhow::bail!("Branch '{}' does not exist locally or on origin", branch);
         }
-
-        if let Some(parent) = local_branch_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        fs::write(&local_branch_path, &commit_hash)?;
-
-        println!("Created local branch '{}' from 'origin/{}'", branch, branch);
-
-        branch_path = local_branch_path;
-    }
-    // ------------------------------------------------------------
-    // 3. Neither local nor remote branch exists
-    // ------------------------------------------------------------
-    else {
-        anyhow::bail!("Branch '{}' does not exist locally or on origin", branch);
-    }
+        remote
+    } else {
+        local_branch_path
+    };
 
     let commit_hash = fs::read_to_string(&branch_path)?.trim().to_string();
 
@@ -74,38 +37,21 @@ pub fn checkout(repo_path: &Path, branch: &str) -> Result<()> {
 
     let files = load_tree_files(repo_path, &commit.tree)?;
 
-    // ------------------------------------------------------------
-    // 4. Make sure checkout will not destroy work
-    // ------------------------------------------------------------
-
-    crate::state::worktree::ensure_clean_working_tree(repo_path, &files)?;
-
-    // ------------------------------------------------------------
-    // 5. Restore target working tree
-    // ------------------------------------------------------------
-
-    crate::state::worktree::restore_working_tree(repo_path, &files)?;
-
-    // ------------------------------------------------------------
-    // 6. Rebuild index
-    // ------------------------------------------------------------
-
-    let mut index = Index::new();
-
-    for (path, hash) in &files {
-        index.add(path.clone(), hash.clone());
+    let head_files = match &old_head {
+        Some(hash) => load_tree_files(repo_path, &get_commit(repo_path, hash)?.tree)?,
+        None => Default::default(),
+    };
+    crate::state::worktree::ensure_clean_working_tree(repo_path, &head_files, &files)?;
+    let mut tx = Transaction::new(repo_path, "checkout");
+    tx.tree(&files)?;
+    if tracking {
+        tx.metadata(&local_ref, &commit_hash);
     }
-
-    index.save(repo_path)?;
-
-    // ------------------------------------------------------------
-    // 7. Update HEAD
-    // ------------------------------------------------------------
-
-    fs::write(
-        repo_path.join("HEAD"),
-        format!("ref: refs/heads/{}\n", branch),
-    )?;
+    tx.metadata("HEAD", format!("ref: {local_ref}\n"));
+    tx.commit()?;
+    if tracking {
+        println!("Created local branch '{}' from 'origin/{}'", branch, branch);
+    }
 
     // The working tree, index, and HEAD are already correct. A graph failure
     // only warns by default; `kg.required` turns it into an error after the

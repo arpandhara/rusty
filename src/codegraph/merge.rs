@@ -75,6 +75,8 @@ pub struct SemanticReport {
     pub max_risk: RiskLevel,
     /// True when the graph could not be synced to `HEAD` before the check.
     pub graph_stale: bool,
+    /// At least one traversal reached its configured bounds on either side.
+    pub truncated: bool,
     /// Supported source paths that could not be read, decoded, or parsed.
     pub skipped_paths: Vec<String>,
 }
@@ -117,11 +119,13 @@ pub fn merge_precheck(
             return Ok(empty_report(base_hash, ours_hash, theirs_hash, true));
         }
 
-        let live_engine = open_engine(root, config)?;
-        let live_matches_ours =
-            live_engine.store().last_commit().ok().flatten().as_deref() == Some(ours_hash);
+        let live_engine = kg::Engine::open_readonly(root, config.engine_config())?;
+        let head = crate::repository::get_head_commit(repo_path)?;
+        let live_matches_ours = head.as_deref() == Some(ours_hash)
+            && super::hooks::fresh(repo_path, config, live_engine.store(), head.as_deref())?;
 
         if live_matches_ours {
+            live_engine.store().verify()?;
             run_precheck(
                 repo_path,
                 &live_engine,
@@ -158,6 +162,12 @@ pub fn merge_precheck(
     };
 
     print_report(&report);
+
+    if required && (!report.skipped_paths.is_empty() || report.truncated) {
+        anyhow::bail!(
+            "merge blocked: incomplete semantic coverage; check skipped paths and impact limits"
+        );
+    }
 
     if strict {
         let threshold = risk_threshold(config.semantic_check_threshold);
@@ -232,14 +242,17 @@ pub fn on_merge_applied(
         let request =
             HookRequest::new(VcsKind::Rusty, HookEvent::PostMerge).with_files(clean_changed);
 
+        super::hooks::worktree(&engine)?;
         let report = engine.run_hook(&request)?;
-        // Conflict-marked files are not valid source in every language. The
-        // engine keeps their previous graph version; that is expected, so this
-        // is a warning rather than a merge failure.
         if !report.failures.is_empty() {
-            eprintln!(
-                "warning: knowledge graph could not index {} merged path(s)",
-                report.failures.len()
+            let errors = report
+                .failures
+                .iter()
+                .map(|f| format!("{}: {}", f.path, f.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            anyhow::bail!(
+                "merge applied but graph synchronization failed: {errors}; retry with `rusty graph hook` after committing"
             );
         }
 
@@ -413,6 +426,10 @@ pub(crate) fn run_precheck(
         conflicts,
         max_risk,
         graph_stale,
+        truncated: ours_reports
+            .values()
+            .chain(theirs_reports.values())
+            .any(|r| r.truncated),
         skipped_paths: skipped.into_iter().collect(),
     })
 }
@@ -640,17 +657,41 @@ fn merge_reports(
     base: &mut BTreeMap<String, BlastRadiusReport>,
     incoming: BTreeMap<String, BlastRadiusReport>,
 ) {
+    fn union(dest: &mut Vec<kg::SymbolRef>, more: Vec<kg::SymbolRef>) {
+        dest.extend(more);
+        dest.sort_by(|a, b| a.uri.cmp(&b.uri));
+        dest.dedup_by(|a, b| a.uri == b.uri);
+    }
     for (uri, report) in incoming {
-        base.entry(uri)
-            .and_modify(|existing| {
-                if report.risk > existing.risk
-                    || (report.direct_callers.len() + report.transitive_dependents.len())
-                        > (existing.direct_callers.len() + existing.transitive_dependents.len())
-                {
-                    *existing = report.clone();
-                }
-            })
-            .or_insert(report);
+        let Some(existing) = base.get_mut(&uri) else {
+            base.insert(uri, report);
+            continue;
+        };
+        existing.risk = existing.risk.max(report.risk);
+        existing.truncated |= report.truncated;
+        existing.max_depth = existing.max_depth.max(report.max_depth);
+        union(&mut existing.roots, report.roots);
+        union(&mut existing.direct_callers, report.direct_callers);
+        union(
+            &mut existing.transitive_dependents,
+            report.transitive_dependents,
+        );
+        let direct: BTreeSet<_> = existing
+            .direct_callers
+            .iter()
+            .map(|s| s.uri.as_str())
+            .collect();
+        existing
+            .transitive_dependents
+            .retain(|s| !direct.contains(s.uri.as_str()));
+        for (items, other) in [
+            (&mut existing.impacted_files, report.impacted_files),
+            (&mut existing.risk_reasons, report.risk_reasons),
+        ] {
+            items.extend(other);
+            items.sort();
+            items.dedup();
+        }
     }
 }
 
@@ -699,7 +740,7 @@ fn build_scratch_engine_for_commit_with_files(
     root: &Path,
     repo_path: &Path,
     commit_hash: &str,
-    tree_hash: &str,
+    _tree_hash: &str,
     files: &BTreeMap<String, String>,
     config: &KgConfig,
 ) -> Result<(kg::Engine, tempfile::TempDir)> {
@@ -710,18 +751,19 @@ fn build_scratch_engine_for_commit_with_files(
     let mut scratch_config = config.engine_config();
     scratch_config.store_dir = scratch_dir.path().to_path_buf();
     let mut scratch_engine = kg::Engine::open_with_config(root, scratch_config)?;
-    let diff = super::changes::diff_tree_maps(&BTreeMap::new(), files);
-    let change_set = super::changes::build_hook_changes_from_files(
-        &scratch_engine,
+    super::hooks::sync_snapshot(
+        &mut scratch_engine,
         repo_path,
-        &diff,
-        tree_hash,
+        config,
+        commit_hash,
         files,
+        usize::MAX,
     )?;
-    let req = kg::HookRequest::new(kg::VcsKind::Rusty, kg::HookEvent::PostCheckout)
-        .with_commit(commit_hash)
-        .with_changes(change_set.changes);
-    scratch_engine.run_hook(&req)?;
+    anyhow::ensure!(
+        !scratch_engine.store().is_stale()?,
+        "incomplete semantic graph for {commit_hash}: excluded source paths"
+    );
+    scratch_engine.store().verify()?;
     Ok((scratch_engine, scratch_dir))
 }
 
@@ -733,6 +775,7 @@ fn empty_report(base: &str, ours: &str, theirs: &str, graph_stale: bool) -> Sema
         conflicts: Vec::new(),
         max_risk: RiskLevel::Low,
         graph_stale,
+        truncated: false,
         skipped_paths: Vec::new(),
     }
 }
@@ -745,6 +788,15 @@ fn print_report(report: &SemanticReport) {
         );
     }
 
+    if report.truncated {
+        eprintln!("warning: semantic impact traversal reached its configured limits");
+    }
+    if !report.skipped_paths.is_empty() {
+        eprintln!(
+            "warning: semantic analysis skipped: {}",
+            report.skipped_paths.join(", ")
+        );
+    }
     if report.conflicts.is_empty() {
         return;
     }
@@ -763,13 +815,6 @@ fn print_report(report: &SemanticReport) {
         for reason in &conflict.reasons {
             eprintln!("    - {reason}");
         }
-    }
-
-    if !report.skipped_paths.is_empty() {
-        eprintln!(
-            "  note: {} source path(s) could not be parsed and were skipped",
-            report.skipped_paths.len()
-        );
     }
 
     eprintln!(
@@ -848,6 +893,44 @@ mod tests {
             .iter()
             .map(|(uri, file)| ((*uri).to_string(), symbol(uri, file)))
             .collect()
+    }
+
+    #[test]
+    fn combined_reports_keep_both_sides_and_highest_risk() {
+        let mut ours = report(
+            "save",
+            "lib.rs",
+            vec![symbol_ref("a", "a.rs")],
+            RiskLevel::Critical,
+        );
+        ours.transitive_dependents.push(symbol_ref("b", "b.rs"));
+        ours.truncated = true;
+        ours.risk_reasons.push("critical".into());
+        let mut theirs = report(
+            "save",
+            "lib.rs",
+            vec![symbol_ref("b", "b.rs"), symbol_ref("c", "c.rs")],
+            RiskLevel::Low,
+        );
+        theirs.transitive_dependents.push(symbol_ref("d", "d.rs"));
+        theirs.impacted_files.push("d.rs".into());
+        theirs.risk_reasons.push("other".into());
+        let mut combined = BTreeMap::from([("save".into(), ours)]);
+        merge_reports(&mut combined, BTreeMap::from([("save".into(), theirs)]));
+        let merged = &combined["save"];
+        assert_eq!(merged.risk, RiskLevel::Critical);
+        assert!(merged.truncated);
+        assert_eq!(
+            merged
+                .direct_callers
+                .iter()
+                .map(|s| s.uri.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert_eq!(merged.transitive_dependents, [symbol_ref("d", "d.rs")]);
+        assert_eq!(merged.risk_reasons, ["critical", "other"]);
+        assert_eq!(merged.impacted_files, ["d.rs", "lib.rs"]);
     }
 
     fn set(paths: &[&str]) -> BTreeSet<String> {
@@ -1027,12 +1110,18 @@ mod tests {
     fn graph_has_signature(root: &Path, file: &str, name: &str, signature: &str) -> bool {
         let engine =
             kg::Engine::open_with_config(root, KgConfig::default().engine_config()).unwrap();
-        engine.graph().find_nodes_by_file(file).iter().any(|index| {
-            engine
-                .graph()
-                .get_node(*index)
-                .is_some_and(|node| node.name() == name && node.signature() == Some(signature))
-        })
+        engine
+            .graph()
+            .unwrap()
+            .find_nodes_by_file(file)
+            .iter()
+            .any(|index| {
+                engine
+                    .graph()
+                    .unwrap()
+                    .get_node(*index)
+                    .is_some_and(|node| node.name() == name && node.signature() == Some(signature))
+            })
     }
 
     #[test]
@@ -1094,6 +1183,40 @@ mod tests {
             "save",
             "pub fn save(x: u32)"
         ));
+    }
+
+    #[test]
+    fn strict_precheck_rejects_incomplete_coverage_even_when_cursor_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::repository::init_at(dir.path()).unwrap();
+        write_and_stage(dir.path(), &repo, "lib.rs", "pub fn old() {}\n");
+        let base = crate::commit::create_commit(&repo, "base".into()).unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(&file, [0xff]).unwrap();
+        let mut index = crate::index::Index::load(&repo).unwrap();
+        index.add(
+            "lib.rs".into(),
+            crate::objects::hash_objects(&file, &repo).unwrap(),
+        );
+        index.save(&repo).unwrap();
+        let ours = crate::commit::create_commit(&repo, "excluded".into()).unwrap();
+        let config = KgConfig {
+            semantic_check: SemanticCheck::Strict,
+            ..Default::default()
+        };
+        let path = config.engine_config().resolve_graph_path(dir.path());
+        assert_eq!(
+            kg::GraphStore::open_existing(&path)
+                .unwrap()
+                .last_commit()
+                .unwrap()
+                .as_deref(),
+            Some(ours.as_str())
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let error = merge_precheck(&repo, &base, &ours, &base, &config, false).unwrap_err();
+        assert!(format!("{error:#}").contains("incomplete semantic graph"));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]

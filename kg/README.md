@@ -15,46 +15,41 @@ network listener.
 
 ### From source
 
-Rust 1.88 or newer is required.
+Rust 1.88 or newer, Cargo and a C compiler are required. From the Rusty
+repository root (the directory containing `kg/`):
 
 ```bash
-git clone https://github.com/rusty-vcs/kg.git
-cd kg
-cargo install --path . --locked
+cargo install --path kg --locked
+kg --help
 ```
 
 The binary is installed as `kg` (usually `~/.cargo/bin/kg`).
 
-### Prebuilt binaries
-
-Tagged releases publish archives for Linux x86_64, macOS x86_64/arm64, and
-Windows x86_64. Download the archive for your platform, verify the adjacent
-`.sha256` file, unpack it, and place `kg` (or `kg.exe`) on your `PATH`.
-
-```bash
-sha256sum -c kg-linux-x86_64.tar.gz.sha256
-tar -xzf kg-linux-x86_64.tar.gz
-install -m 0755 kg ~/.local/bin/kg
-```
-
 ## Quick start
 
+Run in a new directory. This example indexes a small Rust call chain.
+
 ```bash
-cd /path/to/repository
+mkdir kg-demo && cd kg-demo
+cat > main.rs <<'EOF'
+fn save() {}
+fn load() { save(); }
+fn main() { load(); }
+EOF
 
 kg init
 kg index
 kg status --stats
 
 kg query overview
-kg query neighborhood Linker::link --depth 2
-kg query impact Linker::link --depth 8
+kg query neighborhood save --depth 2
+kg query impact save --depth 8
 kg query callchain --from main --to save
 
 kg export --format json > graph.json
-kg mcp                     # newline-delimited JSON-RPC on stdio
 ```
 
+Use `kg mcp` to serve newline-delimited JSON-RPC on stdio.
 The default store is `.kg/` inside the repository. Use `--store-dir` to place it
 elsewhere (for example `.rusty/kg`).
 
@@ -70,7 +65,10 @@ use std::path::Path;
 
 use kg::{Engine, EngineConfig, InitOutcome, StatusOutcome};
 
-let root = Path::new("/path/to/repository");
+# fn main() -> anyhow::Result<()> {
+let directory = tempfile::tempdir()?;
+let root = directory.path();
+std::fs::write(root.join("demo.rs"), "pub fn save() {}")?;
 let store = Path::new(".rusty/kg");
 
 // Create `.rusty/kg/manifest.json` and the store directory.
@@ -95,7 +93,11 @@ let mut engine = Engine::open_with_config(
         ..EngineConfig::default()
     },
 )?;
-engine.index_repository()?;
+let report = engine.index_repository()?;
+assert_eq!(report.files_indexed, 1);
+assert_eq!(engine.query().resolve_symbol("save")?.name, "save");
+# Ok(())
+# }
 ```
 
 `status_kg_repository_with_store` distinguishes `NotInitialized` from a usable
@@ -121,16 +123,16 @@ Add `--verbose` (or `RUST_LOG=debug`) for tracing on stderr.
 
 ## Development
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets --all-features
-cargo test --doc
-cargo doc --no-deps
+Run from `kg/`, using the standalone lockfile:
 
-cargo bench --bench query -- --quick
-cargo bench --bench indexing -- --quick
-cargo run --release --example phase8_memory
+```bash
+cargo test --locked --no-fail-fast
+cargo test --locked --bench indexing --bench query
+cargo doc --locked --no-deps
+
+cargo bench --locked --bench query -- --quick
+cargo bench --locked --bench indexing -- --quick
+cargo run --locked --release --example phase8_memory
 ```
 
 Property tests run with the normal test suite. Optional nightly fuzz targets

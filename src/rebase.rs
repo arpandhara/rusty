@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -15,11 +16,13 @@ use crate::merge::{
     is_merge_in_progress,
 };
 use crate::objects;
-use crate::path_check::{safe_join, validate_object_hash, validate_ref_path};
-use crate::state::index::write_bytes_atomic;
-use crate::state::lock::RepoLock;
+use crate::path_check::{safe_join, validate_object_hash};
+use crate::state::lock::{Mutation, begin};
 use crate::state::revision::resolve_revision;
-use crate::state::worktree::{read_blob, restore_working_tree};
+use crate::state::transaction::Transaction;
+#[cfg(test)]
+use crate::state::worktree::restore_working_tree;
+use crate::state::worktree::{check_destinations, read_blob};
 use crate::tree::{load_tree_files, write_tree};
 
 const MAX_LCS_CELLS: usize = 250_000;
@@ -79,28 +82,31 @@ struct RebasedStoredCommit {
 
 impl RebaseState {
     pub fn load(repo_path: &Path) -> Result<Option<Self>> {
-        let path = repo_path.join(REBASE_STATE_FILE);
-        if !path.exists() {
+        let path = safe_join(repo_path, REBASE_STATE_FILE)?;
+        if !path.try_exists()? {
             return Ok(None);
         }
         let data = fs::read_to_string(&path)?;
         let state: RebaseState =
             serde_json::from_str(&data).context("Invalid REBASE_STATE file")?;
-        Ok(Some(state))
-    }
-
-    pub fn save(&self, repo_path: &Path) -> Result<()> {
-        let path = repo_path.join(REBASE_STATE_FILE);
-        let data = serde_json::to_vec_pretty(self)?;
-        write_bytes_atomic(&path, &data)
-    }
-
-    pub fn remove(repo_path: &Path) -> Result<()> {
-        let path = repo_path.join(REBASE_STATE_FILE);
-        if path.exists() {
-            fs::remove_file(&path)?;
+        crate::state::refs::validate_branch_ref(&state.orig_branch_ref)?;
+        for conflict in &state.conflicts {
+            crate::path_check::validate_worktree_path(&conflict.path)?;
         }
-        Ok(())
+        let branch = safe_join(repo_path, &state.orig_branch_ref)?;
+        for hash in [&state.orig_head, &state.current_head, &state.onto]
+            .into_iter()
+            .chain(&state.remaining)
+            .chain(&state.current_commit)
+        {
+            validate_object_hash(hash)?;
+        }
+        if fs::read_to_string(branch)?.trim() != state.orig_head
+            || fs::read_to_string(safe_join(repo_path, "HEAD")?)?.trim() != state.current_head
+        {
+            bail!("Branch or detached HEAD changed since the last rebase step");
+        }
+        Ok(Some(state))
     }
 }
 
@@ -161,15 +167,15 @@ pub fn run_rebase(repo_path: &Path, options: &RebaseOptions) -> Result<()> {
 }
 
 fn prompt_for_upstream(repo_path: &Path) -> Result<Option<String>> {
-    let head = fs::read_to_string(repo_path.join("HEAD")).unwrap_or_default();
+    let head = fs::read_to_string(safe_join(repo_path, "HEAD")?)?;
     let current_branch = head.strip_prefix("ref: refs/heads/").unwrap_or("").trim();
 
     let mut branches = Vec::new();
-    let heads_dir = repo_path.join("refs/heads");
+    let heads_dir = safe_join(repo_path, "refs/heads")?;
     if heads_dir.is_dir() {
         collect_ref_names(&heads_dir, &heads_dir, "", &mut branches)?;
     }
-    let remotes_dir = repo_path.join("refs/remotes/origin");
+    let remotes_dir = safe_join(repo_path, "refs/remotes/origin")?;
     if remotes_dir.is_dir() {
         collect_ref_names(&remotes_dir, &remotes_dir, "origin/", &mut branches)?;
     }
@@ -219,9 +225,9 @@ fn collect_ref_names(
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        if entry.file_type()?.is_dir() {
             collect_ref_names(root, &path, prefix, out)?;
-        } else if path.is_file() {
+        } else if entry.file_type()?.is_file() {
             let rel = path
                 .strip_prefix(root)?
                 .to_string_lossy()
@@ -233,15 +239,15 @@ fn collect_ref_names(
 }
 
 fn rebase_start(repo_path: &Path, upstream_spec: &str, options: &RebaseOptions) -> Result<()> {
-    let _lock = RepoLock::acquire(repo_path)?;
+    let _lock = begin(repo_path, Mutation::Normal)?;
 
     let branch_ref = read_attached_branch_ref(repo_path)?;
-    validate_ref_path(&branch_ref)?;
+    crate::state::refs::validate_branch_ref(&branch_ref)?;
     let branch_name = branch_ref
         .strip_prefix("refs/heads/")
         .unwrap_or(&branch_ref);
 
-    let branch_path = repo_path.join(&branch_ref);
+    let branch_path = safe_join(repo_path, &branch_ref)?;
     if !branch_path.is_file() {
         bail!("Current branch '{}' has no commits", branch_name);
     }
@@ -251,9 +257,9 @@ fn rebase_start(repo_path: &Path, upstream_spec: &str, options: &RebaseOptions) 
     }
     validate_object_hash(&orig_head)?;
 
-    let upstream_hash = resolve_safe_revision(repo_path, upstream_spec)?;
+    let upstream_hash = resolve_revision(repo_path, upstream_spec)?.commit_id;
     let onto_hash = match &options.onto {
-        Some(spec) => resolve_safe_revision(repo_path, spec)?,
+        Some(spec) => resolve_revision(repo_path, spec)?.commit_id,
         None => upstream_hash.clone(),
     };
 
@@ -329,10 +335,11 @@ fn rebase_start(repo_path: &Path, upstream_spec: &str, options: &RebaseOptions) 
     if can_fast_forward {
         let target_commit = get_commit(repo_path, &onto_hash)?;
         let target_files = load_tree_files(repo_path, &target_commit.tree)?;
-        check_untracked_overwrites(repo_path, &target_files)?;
-        restore_working_tree(repo_path, &target_files)?;
-        rebuild_and_save_index(repo_path, &target_files)?;
-        write_bytes_atomic(&branch_path, onto_hash.as_bytes())?;
+        check_destinations(repo_path, target_files.keys())?;
+        let mut tx = Transaction::new(repo_path, "rebase fast-forward");
+        tx.tree(&target_files)?;
+        tx.metadata(&branch_ref, &onto_hash);
+        tx.commit()?;
 
         let kg_config = codegraph::requested_config(repo_path);
         codegraph::on_rebase(repo_path, &onto_hash, &kg_config)?;
@@ -353,13 +360,10 @@ fn rebase_start(repo_path: &Path, upstream_spec: &str, options: &RebaseOptions) 
     // Checkout onto base (detached HEAD) before replaying commits.
     let onto_commit = get_commit(repo_path, &onto_hash)?;
     let onto_files = load_tree_files(repo_path, &onto_commit.tree)?;
-    check_untracked_overwrites(repo_path, &onto_files)?;
-    restore_working_tree(repo_path, &onto_files)?;
-    rebuild_and_save_index(repo_path, &onto_files)?;
-    write_bytes_atomic(
-        &repo_path.join("HEAD"),
-        format!("{}\n", onto_hash).as_bytes(),
-    )?;
+    check_destinations(repo_path, onto_files.keys())?;
+    let mut tx = Transaction::new(repo_path, "rebase start");
+    tx.tree(&onto_files)?;
+    tx.metadata("HEAD", format!("{onto_hash}\n"));
 
     let state = RebaseState {
         orig_branch_ref: branch_ref,
@@ -372,19 +376,24 @@ fn rebase_start(repo_path: &Path, upstream_spec: &str, options: &RebaseOptions) 
         skipped_commits: 0,
         replayed_commits: 0,
     };
-    state.save(repo_path)?;
+    tx.json(REBASE_STATE_FILE, &state)?;
+    tx.commit()?;
 
     drive_rebase_loop(repo_path, state)
 }
 
 fn rebase_continue(repo_path: &Path) -> Result<()> {
-    let _lock = RepoLock::acquire(repo_path)?;
+    let _lock = begin(repo_path, Mutation::Rebase)?;
+    let mut tx = Transaction::new(repo_path, "rebase continue");
 
     let mut state = RebaseState::load(repo_path)?.context("No rebase in progress.")?;
 
-    if let Some(merge_state) = MergeState::load(repo_path)?
-        && merge_state.has_unresolved_conflicts()
-    {
+    let merge_state = MergeState::load(repo_path)?;
+    anyhow::ensure!(
+        merge_state.as_ref().map(|s| &s.merge_head) == state.current_commit.as_ref(),
+        "Inconsistent rebase conflict state"
+    );
+    if merge_state.is_some_and(|s| s.has_unresolved_conflicts()) {
         bail!(
             "Unresolved conflicts remain. Resolve them and run 'rusty add <files>' \
              before running 'rusty rebase --continue'."
@@ -437,22 +446,20 @@ fn rebase_continue(repo_path: &Path) -> Result<()> {
             );
             state.current_head = new_hash;
             state.replayed_commits += 1;
-            write_bytes_atomic(
-                &repo_path.join("HEAD"),
-                format!("{}\n", state.current_head).as_bytes(),
-            )?;
+            tx.metadata("HEAD", format!("{}\n", state.current_head));
         }
     }
 
     state.conflicts.clear();
-    MergeState::remove(repo_path)?;
-    state.save(repo_path)?;
+    tx.remove("MERGE_STATE");
+    tx.json(REBASE_STATE_FILE, &state)?;
+    tx.commit()?;
 
     drive_rebase_loop(repo_path, state)
 }
 
 fn rebase_skip(repo_path: &Path) -> Result<()> {
-    let _lock = RepoLock::acquire(repo_path)?;
+    let _lock = begin(repo_path, Mutation::Rebase)?;
 
     let mut state = RebaseState::load(repo_path)?.context("No rebase in progress.")?;
 
@@ -463,13 +470,15 @@ fn rebase_skip(repo_path: &Path) -> Result<()> {
 
     let head_commit = get_commit(repo_path, &state.current_head)?;
     let head_files = load_tree_files(repo_path, &head_commit.tree)?;
-    restore_working_tree(repo_path, &head_files)?;
-    rebuild_and_save_index(repo_path, &head_files)?;
+    check_destinations(repo_path, head_files.keys())?;
+    let mut tx = Transaction::new(repo_path, "rebase skip");
+    tx.tree(&head_files)?;
 
     state.conflicts.clear();
     state.skipped_commits += 1;
-    MergeState::remove(repo_path)?;
-    state.save(repo_path)?;
+    tx.remove("MERGE_STATE");
+    tx.json(REBASE_STATE_FILE, &state)?;
+    tx.commit()?;
 
     println!("Skipped commit {}.", short_hash(&skipped));
 
@@ -477,28 +486,20 @@ fn rebase_skip(repo_path: &Path) -> Result<()> {
 }
 
 fn rebase_abort(repo_path: &Path) -> Result<()> {
-    let _lock = RepoLock::acquire(repo_path)?;
+    let _lock = begin(repo_path, Mutation::Rebase)?;
 
     let state = RebaseState::load(repo_path)?.context("No rebase in progress.")?;
 
     let orig_commit = get_commit(repo_path, &state.orig_head)?;
     let orig_files = load_tree_files(repo_path, &orig_commit.tree)?;
 
-    restore_working_tree(repo_path, &orig_files)?;
-    rebuild_and_save_index(repo_path, &orig_files)?;
-
-    validate_ref_path(&state.orig_branch_ref)?;
-    write_bytes_atomic(
-        &repo_path.join(&state.orig_branch_ref),
-        state.orig_head.as_bytes(),
-    )?;
-    write_bytes_atomic(
-        &repo_path.join("HEAD"),
-        format!("ref: {}\n", state.orig_branch_ref).as_bytes(),
-    )?;
-
-    MergeState::remove(repo_path)?;
-    RebaseState::remove(repo_path)?;
+    check_destinations(repo_path, orig_files.keys())?;
+    let mut tx = Transaction::new(repo_path, "rebase abort");
+    tx.tree(&orig_files)?;
+    tx.metadata("HEAD", format!("ref: {}\n", state.orig_branch_ref));
+    tx.remove("MERGE_STATE");
+    tx.remove(REBASE_STATE_FILE);
+    tx.commit()?;
 
     let kg_config = codegraph::requested_config(repo_path);
     codegraph::on_rebase(repo_path, &state.orig_head, &kg_config)?;
@@ -516,12 +517,9 @@ fn rebase_abort(repo_path: &Path) -> Result<()> {
 }
 
 fn drive_rebase_loop(repo_path: &Path, mut state: RebaseState) -> Result<()> {
-    let repo_root = repo_path
-        .parent()
-        .context("Invalid repository path")?
-        .canonicalize()?;
-
     while !state.remaining.is_empty() {
+        // A stopped replay can be resumed after the index or disk changed.
+        ensure_clean_working_tree_and_index(repo_path, &state.current_head)?;
         let commit_hash = state.remaining.remove(0);
         let (orig_commit, orig_meta) = get_commit_details(repo_path, &commit_hash)?;
         let parent_files = match orig_commit.parents.first() {
@@ -536,9 +534,10 @@ fn drive_rebase_loop(repo_path: &Path, mut state: RebaseState) -> Result<()> {
         let head_commit = get_commit(repo_path, &state.current_head)?;
         let ours_files = load_tree_files(repo_path, &head_commit.tree)?;
 
-        let outcome = apply_cherry_pick_trees(
+        let mut tx = Transaction::new(repo_path, "rebase replay");
+        let outcome = plan_cherry_pick(
             repo_path,
-            &repo_root,
+            &mut tx,
             &parent_files,
             &ours_files,
             &theirs_files,
@@ -547,7 +546,7 @@ fn drive_rebase_loop(repo_path: &Path, mut state: RebaseState) -> Result<()> {
         )?;
 
         if outcome.conflicts.is_empty() {
-            let new_tree = write_tree(repo_path)?;
+            let new_tree = crate::tree::write_index_tree(repo_path, &outcome.index)?;
             if new_tree == head_commit.tree {
                 println!(
                     "  skipping already-applied commit {} ({})",
@@ -571,22 +570,21 @@ fn drive_rebase_loop(repo_path: &Path, mut state: RebaseState) -> Result<()> {
                 );
                 state.current_head = new_hash;
                 state.replayed_commits += 1;
-                write_bytes_atomic(
-                    &repo_path.join("HEAD"),
-                    format!("{}\n", state.current_head).as_bytes(),
-                )?;
+                tx.metadata("HEAD", format!("{}\n", state.current_head));
             }
-            state.save(repo_path)?;
+            tx.json(REBASE_STATE_FILE, &state)?;
+            tx.commit()?;
         } else {
             let merge_state = MergeState {
                 merge_head: commit_hash.clone(),
                 conflicts: outcome.conflicts.clone(),
             };
-            merge_state.save(repo_path)?;
+            tx.json("MERGE_STATE", &merge_state)?;
 
             state.current_commit = Some(commit_hash.clone());
             state.conflicts = outcome.conflicts.clone();
-            state.save(repo_path)?;
+            tx.json(REBASE_STATE_FILE, &state)?;
+            tx.commit()?;
 
             println!(
                 "\nRebase stopped at {} ({}) due to {} conflict(s):",
@@ -606,18 +604,12 @@ fn drive_rebase_loop(repo_path: &Path, mut state: RebaseState) -> Result<()> {
     }
 
     // Rebase completed cleanly: update original branch ref and re-attach HEAD.
-    validate_ref_path(&state.orig_branch_ref)?;
-    write_bytes_atomic(
-        &repo_path.join(&state.orig_branch_ref),
-        state.current_head.as_bytes(),
-    )?;
-    write_bytes_atomic(
-        &repo_path.join("HEAD"),
-        format!("ref: {}\n", state.orig_branch_ref).as_bytes(),
-    )?;
-
-    MergeState::remove(repo_path)?;
-    RebaseState::remove(repo_path)?;
+    let mut tx = Transaction::new(repo_path, "rebase finish");
+    tx.metadata(&state.orig_branch_ref, &state.current_head);
+    tx.metadata("HEAD", format!("ref: {}\n", state.orig_branch_ref));
+    tx.remove("MERGE_STATE");
+    tx.remove(REBASE_STATE_FILE);
+    tx.commit()?;
 
     let kg_config = codegraph::requested_config(repo_path);
     codegraph::on_rebase(repo_path, &state.current_head, &kg_config)?;
@@ -639,11 +631,12 @@ fn drive_rebase_loop(repo_path: &Path, mut state: RebaseState) -> Result<()> {
 
 struct CherryPickOutcome {
     conflicts: Vec<MergeConflict>,
+    index: Index,
 }
 
-fn apply_cherry_pick_trees(
+fn plan_cherry_pick(
     repo_path: &Path,
-    repo_root: &Path,
+    tx: &mut Transaction<'_>,
     base: &BTreeMap<String, String>,
     ours: &BTreeMap<String, String>,
     theirs: &BTreeMap<String, String>,
@@ -692,8 +685,9 @@ fn apply_cherry_pick_trees(
                 });
             }
             (Some(_), None, Some(t)) => {
-                let bytes = read_blob(repo_path, t)?;
-                conflict_disk_writes.push((path.clone(), bytes));
+                // Track the incoming file provisionally so skip and abort can
+                // restore the previous tree. MERGE_STATE still blocks continue.
+                conflict_index_entries.push((path.clone(), t.clone()));
                 conflicts.push(MergeConflict {
                     path,
                     kind: MergeConflictKind::DeleteModify,
@@ -757,19 +751,21 @@ fn apply_cherry_pick_trees(
     for (p, h) in conflict_index_entries {
         disk_target.insert(p, h);
     }
-    restore_working_tree(repo_path, &disk_target)?;
+    // A replay may introduce a path that was absent from both the original
+    // tip and the onto tree. Check before restoring even the clean paths.
+    check_destinations(
+        repo_path,
+        disk_target
+            .keys()
+            .chain(conflict_disk_writes.iter().map(|(path, _)| path)),
+    )?;
+    let index = tx.tree(&disk_target)?;
 
     for (rel_path, bytes) in conflict_disk_writes {
-        let full_path = safe_join(repo_root, &rel_path)?;
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        write_bytes_atomic(&full_path, &bytes)?;
+        tx.bytes(&rel_path, bytes);
     }
 
-    rebuild_and_save_index(repo_path, &disk_target)?;
-
-    Ok(CherryPickOutcome { conflicts })
+    Ok(CherryPickOutcome { conflicts, index })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1107,29 +1103,14 @@ fn write_rebased_commit(
     };
 
     let data = serde_json::to_vec(&stored)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-    let commit_hash = hex::encode(hasher.finalize());
-
-    let commit_path = repo_path.join("objects/commits").join(&commit_hash);
-    if !commit_path.exists() {
-        write_bytes_atomic(&commit_path, &data)?;
-    }
-
-    Ok(commit_hash)
+    objects::publish(repo_path, "commits", &data)
 }
 
 fn store_blob_bytes(repo_path: &Path, data: &[u8]) -> Result<String> {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let hash = hex::encode(hasher.finalize());
-    let blob_path = repo_path.join("objects/blobs").join(&hash);
-    if !blob_path.exists() {
-        write_bytes_atomic(&blob_path, data)?;
-    }
-    Ok(hash)
+    objects::publish(repo_path, "blobs", data)
 }
 
+#[cfg(test)]
 fn rebuild_and_save_index(repo_path: &Path, files: &BTreeMap<String, String>) -> Result<()> {
     let mut index = Index::new();
     for (path, hash) in files {
@@ -1139,7 +1120,7 @@ fn rebuild_and_save_index(repo_path: &Path, files: &BTreeMap<String, String>) ->
 }
 
 fn read_attached_branch_ref(repo_path: &Path) -> Result<String> {
-    let head_content = fs::read_to_string(repo_path.join("HEAD"))?;
+    let head_content = fs::read_to_string(safe_join(repo_path, "HEAD")?)?;
     let branch_ref = head_content
         .trim()
         .strip_prefix("ref: ")
@@ -1151,17 +1132,6 @@ fn read_attached_branch_ref(repo_path: &Path) -> Result<String> {
         bail!("Invalid HEAD reference '{}'", branch_ref);
     }
     Ok(branch_ref)
-}
-
-fn resolve_safe_revision(repo_path: &Path, spec: &str) -> Result<String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        bail!("Revision cannot be empty");
-    }
-    let base_end = trimmed.find(['^', '~']).unwrap_or(trimmed.len());
-    let base = trimmed[..base_end].trim();
-    validate_ref_path(base).with_context(|| format!("Unsafe revision '{}'", spec))?;
-    Ok(resolve_revision(repo_path, trimmed)?.commit_id)
 }
 
 fn ensure_clean_working_tree_and_index(repo_path: &Path, current_hash: &str) -> Result<()> {
@@ -1206,31 +1176,6 @@ fn ensure_clean_working_tree_and_index(repo_path: &Path, current_hash: &str) -> 
     Ok(())
 }
 
-fn check_untracked_overwrites(
-    repo_path: &Path,
-    target_files: &BTreeMap<String, String>,
-) -> Result<()> {
-    let repo_root = repo_path
-        .parent()
-        .context("Invalid repository path")?
-        .canonicalize()?;
-    let index = Index::load(repo_path)?;
-
-    for path in target_files.keys() {
-        if index.contains(path) {
-            continue;
-        }
-        let full_path = safe_join(&repo_root, path)?;
-        if full_path.exists() {
-            bail!(
-                "Cannot rebase: untracked file '{}' would be overwritten.",
-                path
-            );
-        }
-    }
-    Ok(())
-}
-
 fn print_dry_run_preview(preview: &RebasePlanPreview) {
     println!("Rebase preview for branch '{}':", preview.branch);
     println!("  Current HEAD : {}", short_hash(&preview.orig_head));
@@ -1247,7 +1192,7 @@ fn print_dry_run_preview(preview: &RebasePlanPreview) {
 }
 
 fn is_binary(data: &[u8]) -> bool {
-    data.iter().take(8000).any(|&b| b == 0)
+    data.iter().take(8000).any(|&b| b == 0) || std::str::from_utf8(data).is_err()
 }
 
 fn first_line(text: &str) -> &str {

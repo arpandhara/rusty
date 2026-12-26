@@ -2,11 +2,11 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
 
-use crate::fetch::fetch;
+use crate::fetch::fetch_locked;
 use crate::merge;
-use crate::merge::merge as do_merge;
 
 pub fn pull(repo_path: &Path) -> Result<()> {
+    let lock = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Normal)?;
     // ── Block pull during active merge ─────────────────────────────────
     if merge::is_merge_in_progress(repo_path) {
         anyhow::bail!(
@@ -19,7 +19,7 @@ pub fn pull(repo_path: &Path) -> Result<()> {
     // 1. Read HEAD
     // ------------------------------------------------------------
 
-    let head_path = repo_path.join("HEAD");
+    let head_path = crate::path_check::safe_join(repo_path, "HEAD")?;
 
     let head = fs::read_to_string(&head_path)?.trim().to_string();
 
@@ -32,6 +32,7 @@ pub fn pull(repo_path: &Path) -> Result<()> {
         .context("Cannot pull while HEAD is detached")?
         .trim();
 
+    crate::state::refs::validate_branch_ref(branch_ref)?;
     let branch = branch_ref
         .strip_prefix("refs/heads/")
         .context("Invalid HEAD reference")?;
@@ -46,17 +47,14 @@ pub fn pull(repo_path: &Path) -> Result<()> {
     // 3. Fetch ALL remote branches
     // ------------------------------------------------------------
 
-    fetch(repo_path)?;
+    fetch_locked(repo_path, &lock)?;
 
     // ------------------------------------------------------------
     // 4. Verify remote tracking branch exists
     // ------------------------------------------------------------
 
-    let remote_branch_path = repo_path
-        .join("refs")
-        .join("remotes")
-        .join("origin")
-        .join(branch);
+    let remote_branch = format!("refs/remotes/origin/{branch}");
+    let remote_branch_path = crate::path_check::safe_join(repo_path, &remote_branch)?;
 
     if !remote_branch_path.exists() {
         anyhow::bail!("No remote tracking branch to pull from for '{}'.", branch);
@@ -72,9 +70,7 @@ pub fn pull(repo_path: &Path) -> Result<()> {
     // 5. Merge remote-tracking branch
     // ------------------------------------------------------------
 
-    let remote_branch = format!("origin/{}", branch);
-
-    do_merge(repo_path, &remote_branch, false)?;
+    merge::merge_locked(repo_path, &remote_branch, false, &lock)?;
 
     Ok(())
 }

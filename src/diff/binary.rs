@@ -1,15 +1,14 @@
 //! Binary-file detection and safe summaries.
 //!
-//! A file is treated as binary if it contains a NUL byte. Binary content is
+//! A file is treated as binary if it contains NUL or invalid UTF-8. Binary content is
 //! never written raw to a terminal; instead a size/hash summary is emitted.
 
 use crate::diff::ir::BinarySummary;
 use crate::objects;
 
-/// Detect whether `bytes` look like binary (contains a NUL byte in the first
-/// 8 KiB, which is cheap and reliable for the common case).
+/// Validate the full buffer before treating it as line-oriented text.
 pub fn is_binary(bytes: &[u8]) -> bool {
-    bytes.iter().take(8192).any(|b| *b == 0)
+    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
 }
 
 /// Build a `BinarySummary` for a file, given optional old/new content.

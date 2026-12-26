@@ -20,6 +20,7 @@ repository: every scenario runs in a fresh temporary directory.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -44,6 +45,8 @@ class Scenario:
     lines_per_file: int
     modify: int
     rename: int = 0
+    edits: int = 1
+    mixed: bool = False
     commit_range: bool = False
     diff_args: list[str] = field(default_factory=list)
 
@@ -73,7 +76,8 @@ SCENARIOS: list[Scenario] = [
         description="one 60k-line file with 120 edited lines",
         files=1,
         lines_per_file=60_000,
-        modify=120,
+        modify=1,
+        edits=120,
     ),
     Scenario(
         name="rename-heavy",
@@ -82,6 +86,7 @@ SCENARIOS: list[Scenario] = [
         lines_per_file=40,
         modify=0,
         rename=30,
+        commit_range=True,
     ),
     Scenario(
         name="mixed-commit-range",
@@ -89,8 +94,15 @@ SCENARIOS: list[Scenario] = [
         files=300,
         lines_per_file=30,
         modify=20,
+        mixed=True,
         commit_range=True,
     ),
+    Scenario("filtered-worktree", "one selected edit among 128 large files",
+             128, 10_000, 1, diff_args=["--", "src/file_00000.rs"]),
+    Scenario("unique-patience", "12k unique lines with 24 edits using patience",
+             1, 12_000, 1, edits=24, diff_args=["--diff-algorithm=patience"]),
+    Scenario("exact-renames", "600 unchanged files moved between commits",
+             600, 16, 0, rename=600, edits=0, commit_range=True),
 ]
 
 
@@ -114,7 +126,7 @@ def is_runnable(path: str | Path) -> bool:
 
 def find_binary(explicit: str | None, name: str) -> str:
     if explicit:
-        return explicit
+        return str(Path(shutil.which(explicit) or explicit).resolve())
     for profile in ("release", "debug"):
         candidate = ROOT / "target" / profile / name
         if candidate.is_file() and is_runnable(candidate):
@@ -156,9 +168,7 @@ def body_for(file_index: int, lines: int) -> str:
         if line % 7 == 0:
             out.append(f"// module {file_index} line {line} marker-{file_index}-{line}")
         elif line % 11 == 0:
-            out.append(f"pub fn func_{file_index}_{line}() -> u32 {{")
-            out.append(f"    {file_index * 1000 + line}")
-            out.append("}")
+            out.append(f"pub fn func_{file_index}_{line}() -> u32 {{ {file_index * 1000 + line} }}")
         else:
             out.append(f"let value_{file_index}_{line} = {file_index + line};")
     return "\n".join(out) + "\n"
@@ -223,25 +233,21 @@ def build_repo(
             new = old.with_name(f"renamed_{index:05}.rs")
             os.replace(old, new)
             new.write_text(
-                mutate_body(new.read_text(encoding="utf-8"), index, 1),
+                mutate_body(new.read_text(encoding="utf-8"), index, scenario.edits),
                 encoding="utf-8",
             )
 
     for index in range(scenario.rename, scenario.rename + scenario.modify):
-        path = paths[index] if index < len(paths) else paths[index % len(paths)]
-        if not path.exists():
-            path = paths[index % len(paths)]
-        edits = max(1, scenario.lines_per_file // 500)
+        path = paths[index]
         path.write_text(
-            mutate_body(path.read_text(encoding="utf-8"), index, edits),
+            mutate_body(path.read_text(encoding="utf-8"), index, scenario.edits),
             encoding="utf-8",
         )
 
     if scenario.commit_range:
-        if scenario.files > 1:
+        if scenario.mixed:
             write_text(root / "src" / "added_note.rs", body_for(999_999, 8))
-            if len(paths) > 2:
-                paths[1].unlink()
+            paths[-1].unlink()
 
         commit(root, kind, rusty, git, "change", env)
         return ["base", "HEAD"] + scenario.extra_args
@@ -256,35 +262,46 @@ def diff_command(
     git: str,
     tail: list[str],
 ) -> list[str]:
-    if kind == "rusty":
-        return [rusty, "diff", *tail]
-    command = [git, "diff", *tail]
-    if scenario.rename:
-        command.insert(2, "-M")
-    return command
+    flags = ["-M"] if scenario.rename else (["--no-renames"] if kind == "git" else [])
+    return [rusty if kind == "rusty" else git, "diff", *flags, *tail]
 
 
-def numstat_command(
-    scenario: Scenario,
-    kind: str,
-    rusty: str,
-    git: str,
-    tail: list[str],
-) -> list[str]:
-    if kind == "rusty":
-        return [rusty, "diff", "--numstat", *tail]
-    command = [git, "diff", "--numstat", "--no-renames", *tail]
-    return command
+def verify_changes(scenario: Scenario, commands: dict, root: Path, env: dict) -> dict:
+    """Check both tools against the fixture, including exact old/new rename pairs."""
+    expected = {}
+    for i in range(scenario.rename + scenario.modify):
+        old = f"src/file_{i:05}.rs"
+        new = f"src/renamed_{i:05}.rs" if i < scenario.rename else old
+        expected[new] = (scenario.edits, scenario.edits, old)
+    if scenario.mixed:
+        deleted = f"src/file_{scenario.files - 1:05}.rs"
+        expected[deleted] = (0, scenario.lines_per_file, deleted)
+        expected["src/added_note.rs"] = (8, 0, "src/added_note.rs")
 
-
-def parse_numstat(output: str) -> dict[str, tuple[str, str]]:
-    stats: dict[str, tuple[str, str]] = {}
-    for line in output.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 3:
-            added, deleted, path = parts
-            stats[path] = (added, deleted)
-    return stats
+    for kind, command in commands.items():
+        flag = ["--json"] if kind == "rusty" else ["--numstat", "-z"]
+        out = subprocess.check_output(command[:2] + flag + command[2:],
+                                      cwd=root / kind, env=env, text=True)
+        actual = {}
+        if kind == "rusty":
+            for file in json.loads(out)["files"]:
+                path, status = file["path"], file["status"]
+                old = status["Renamed"]["from"] if isinstance(status, dict) else path
+                actual[path] = (file["added_lines"], file["deleted_lines"], old)
+        else:
+            fields = iter(out.rstrip("\0").split("\0"))
+            for row in fields:
+                adds, dels, path = row.split("\t")
+                old = path
+                if not path:
+                    old, path = next(fields), next(fields)
+                actual[path] = (int(adds), int(dels), old)
+        if actual != expected:
+            diff = sorted(set(actual.items()) ^ set(expected.items()))
+            raise RuntimeError(f"{scenario.name}: {kind} fixture mismatch: {diff[:5]}")
+    return {"changed": len(expected), "renames": scenario.rename, "numstat_match": True,
+            "added_lines": sum(row[0] for row in expected.values()),
+            "deleted_lines": sum(row[1] for row in expected.values())}
 
 
 def time_command(
@@ -292,11 +309,9 @@ def time_command(
     cwd: Path,
     env: dict[str, str],
     repeats: int,
-) -> tuple[float, str]:
-    """Return (median milliseconds, raw stdout of the last run)."""
+) -> list[float]:
     run(cmd, cwd, env)  # warm-up
     samples: list[float] = []
-    stdout = ""
     for _ in range(repeats):
         start = time.perf_counter()
         result = subprocess.run(
@@ -312,11 +327,26 @@ def time_command(
             raise RuntimeError(
                 f"command failed: {' '.join(cmd)}\n{result.stderr}"
             )
-        stdout = result.stdout
-    return statistics.median(samples), stdout
+    return samples
 
 
 def peak_rss_mb(cmd: list[str], cwd: Path, env: dict[str, str]) -> float | None:
+    if hasattr(os, "wait4"):
+        # Fork from a fresh, minimal process: Linux includes the forking
+        # parent's resident pages in the child's high-water mark before exec.
+        helper = """
+import os, sys
+pid = os.fork()
+if not pid:
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    os.execv(sys.argv[1], sys.argv[1:])
+_, status, usage = os.wait4(pid, 0)
+print(usage.ru_maxrss)
+sys.exit(os.waitstatus_to_exitcode(status))
+"""
+        rss = subprocess.check_output([sys.executable, "-S", "-c", helper, *cmd],
+                                      cwd=cwd, env=env, text=True)
+        return int(rss) / (1024**2 if sys.platform == "darwin" else 1024)
     time_bin = Path("/usr/bin/time")
     if not time_bin.is_file():
         return None
@@ -355,7 +385,7 @@ def run_scenario(
         "description": scenario.description,
         "files": scenario.files,
         "lines_per_file": scenario.lines_per_file,
-        "changed": scenario.modify + scenario.rename,
+        "diff_args": scenario.extra_args,
         "commit_range": scenario.commit_range,
     }
 
@@ -367,38 +397,17 @@ def run_scenario(
             repo.mkdir()
             tails[kind] = build_repo(repo, scenario, kind, rusty, git, env)
 
+        commands = {k: diff_command(scenario, k, rusty, git, tail) for k, tail in tails.items()}
+        record.update(verify_changes(scenario, commands, temp_root, env))
         print(f"  timing {scenario.name} ...", flush=True)
-        for kind in ("rusty", "git"):
+        for kind, cmd in commands.items():
             repo = temp_root / kind
-            cmd = diff_command(scenario, kind, rusty, git, tails[kind])
-            median_ms, _ = time_command(cmd, repo, env, repeats)
-            record[f"{kind}_ms"] = round(median_ms, 2)
+            samples = time_command(cmd, repo, env, repeats)
+            record[f"{kind}_samples_ms"] = samples
+            record[f"{kind}_ms"] = round(statistics.median(samples), 2)
             record[f"{kind}_peak_rss_mb"] = peak_rss_mb(cmd, repo, env)
 
         record["speedup"] = round(record["git_ms"] / record["rusty_ms"], 2)
-
-        # Correctness cross-check: per-file added/deleted counts must match.
-        # Rename scenarios are excluded because the two tools group renames
-        # differently in --numstat output.
-        if not scenario.commit_range and not scenario.rename:
-            parity: dict[str, str] = {}
-            for kind in ("rusty", "git"):
-                repo = temp_root / kind
-                cmd = numstat_command(scenario, kind, rusty, git, tails[kind])
-                result = subprocess.run(
-                    cmd,
-                    cwd=repo,
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                if result.returncode == 0:
-                    parity[kind] = result.stdout
-            if "rusty" in parity and "git" in parity:
-                record["numstat_match"] = parse_numstat(
-                    parity["rusty"]
-                ) == parse_numstat(parity["git"])
 
         return record
     finally:
@@ -444,6 +453,8 @@ def main() -> int:
     )
     parser.add_argument("--keep", action="store_true", help="keep temporary repos")
     args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
 
     rusty = find_binary(args.rusty, "rusty")
     git = find_binary(args.git, "git")
@@ -477,7 +488,10 @@ def main() -> int:
     summary = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "rusty": rusty,
+        "rusty_sha256": hashlib.sha256(Path(rusty).read_bytes()).hexdigest(),
+        "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "git": git,
+        "git_version": subprocess.check_output([git, "--version"], text=True).strip(),
         "platform": platform.platform(),
         "python": platform.python_version(),
         "cpu_count": os.cpu_count(),

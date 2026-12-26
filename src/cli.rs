@@ -68,7 +68,7 @@ pub enum Commands {
         #[arg(short, long, visible_alias = "c")]
         cached: bool,
 
-        /// Only show changes for these paths (repeatable)
+        /// Limit to repo-relative files, directories, or globs (* within a directory, ** across directories)
         #[arg(last = true)]
         pathspec: Vec<String>,
 
@@ -90,8 +90,8 @@ pub enum Commands {
         #[arg(short = 'M', long, visible_alias = "M")]
         find_renames: bool,
 
-        /// Similarity threshold for rename detection (0-100)
-        #[arg(short, long, visible_alias = "r", default_value = "50")]
+        /// Similarity threshold for rename detection (0 = exact matches only)
+        #[arg(short, long, visible_alias = "r", default_value = "50", value_parser = clap::value_parser!(u8).range(0..=100))]
         rename_similarity: u8,
 
         /// Produce a minimal diff (slower)
@@ -341,6 +341,14 @@ pub enum Commands {
 pub enum GraphCommands {
     /// Create the graph store without touching VCS metadata
     Init,
+    /// Verify graph records, indexes and committed coverage
+    Verify,
+    /// Save an independent verified graph backup
+    Backup,
+    /// Restore the verified backup or previous generation
+    Recover,
+    /// Replace the graph from committed HEAD, even if the old store cannot open
+    Rebuild,
     /// Report whether the graph store exists and is usable
     Status {
         /// Print node, edge, and file counts by kind
@@ -373,8 +381,8 @@ pub enum GraphCommands {
     },
     /// Apply an incremental hook update manually (default: sync the graph to HEAD)
     Hook {
-        /// Commit hash to record as the last indexed commit (default: HEAD)
-        #[arg(short, long, visible_alias = "c")]
+        /// Synchronize from this commit's blobs (default: HEAD)
+        #[arg(short, long, visible_alias = "c", conflicts_with_all = ["files", "stdin"])]
         commit: Option<String>,
         /// Explicit changed file, repository-relative (repeatable)
         #[arg(short, long = "file", visible_alias = "f")]
@@ -577,6 +585,8 @@ pub enum GraphQueryCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum RecoverCommands {
+    /// Recover an interrupted VCS operation without undoing a completed reset
+    Operation,
     /// Inspect or restore the ref moved by the most recent completed reset
     Reset {
         /// Preview the recovery without changing the ref

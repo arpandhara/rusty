@@ -4,6 +4,7 @@ use std::path::Path;
 use crate::index::Index;
 
 pub fn rm_cached(path: &str, repo_path: &Path) -> Result<()> {
+    let _guard = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Stage)?;
     let repo_root = repo_path.parent().context("Invalid repository path")?;
 
     let mut index = Index::load(repo_path)?;
@@ -28,6 +29,7 @@ pub fn rm_cached(path: &str, repo_path: &Path) -> Result<()> {
             .replace('\\', "/")
     };
 
+    crate::path_check::validate_worktree_path(&relative_path)?;
     if !index.contains(&relative_path) {
         bail!("pathspec '{}' is not tracked", path);
     }
@@ -46,6 +48,7 @@ pub fn rm_cached(path: &str, repo_path: &Path) -> Result<()> {
 /// Remove a file or every tracked entry under a directory from the index only.
 /// Working-tree files are never touched.
 pub fn rm_cached_recursive(path: &str, repo_path: &Path) -> Result<()> {
+    let _guard = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Stage)?;
     let repo_root = repo_path
         .parent()
         .context("Invalid repository path")?

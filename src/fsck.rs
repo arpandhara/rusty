@@ -9,7 +9,8 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::index::Index;
+use crate::objects::ObjectType;
+use crate::path_check::safe_join;
 use crate::tree::Tree;
 
 enum FileBytes {
@@ -24,24 +25,6 @@ impl Deref for FileBytes {
         match self {
             FileBytes::Mmap(m) => m,
             FileBytes::Vec(v) => v,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ObjectType {
-    Blob,
-    Tree,
-    Commit,
-}
-
-impl std::fmt::Display for ObjectType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ObjectType::Blob => write!(f, "blob"),
-            ObjectType::Tree => write!(f, "tree"),
-            ObjectType::Commit => write!(f, "commit"),
         }
     }
 }
@@ -116,17 +99,41 @@ impl Default for FsckOptions {
 pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
     let mut problems: Vec<Problem> = Vec::new();
 
-    // 1. Discover all root references (branches, tags, remotes, HEAD, MERGE_HEAD, index)
-    let root_refs = discover_roots(repo_path, &mut problems);
+    let repo = crate::state::Repository::from_path(repo_path)?;
+    // Read-only diagnostics must work even with a pending journal.
+    let _lock = if options.lost_found {
+        crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Normal)?
+    } else {
+        repo.lock_for_recovery()?
+    };
+    let roots = crate::state::roots::discover(&repo);
+    let root_refs = roots.entries;
+    for message in roots.errors {
+        problems.push(Problem {
+            severity: ProblemSeverity::Error,
+            code: "ROOT_READ_ERROR",
+            message,
+            target: "repository metadata".into(),
+        });
+    }
+    if !repo_path.join("HEAD").exists() {
+        problems.push(Problem {
+            severity: ProblemSeverity::Error,
+            code: "HEAD_MISSING",
+            message: "HEAD file does not exist".into(),
+            target: "HEAD".into(),
+        });
+    }
 
     // 2. Discover all objects physically stored on disk: (hash, type, path)
     let disk_objects = scan_disk_objects(repo_path, &mut problems);
 
     // Build fast lookup table of disk objects
-    let mut disk_map: HashMap<String, (ObjectType, PathBuf)> =
-        HashMap::with_capacity(disk_objects.len());
+    let mut disk_map = HashMap::with_capacity(disk_objects.len());
+    let mut types = HashMap::new();
     for (hash, obj_type, path) in &disk_objects {
-        disk_map.insert(hash.clone(), (*obj_type, path.clone()));
+        disk_map.insert((hash.clone(), *obj_type), path);
+        types.insert(hash.as_str(), *obj_type);
     }
 
     // 3. Parallel verification of objects on disk
@@ -161,7 +168,18 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
                         Some(mmap) => Some(FileBytes::Mmap(mmap)),
                         None => {
                             // Empty file or mmap fallback (e.g. empty blobs)
-                            fs::read(path).ok().map(FileBytes::Vec)
+                            match fs::read(path) {
+                                Ok(data) => Some(FileBytes::Vec(data)),
+                                Err(e) => {
+                                    obj_problems.push(Problem {
+                                        severity: ProblemSeverity::Error,
+                                        code: "OBJECT_READ_ERROR",
+                                        message: e.to_string(),
+                                        target: hash.clone(),
+                                    });
+                                    None
+                                }
+                            }
                         }
                     }
                 }
@@ -205,11 +223,20 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
                                 let mut seen_names = HashSet::new();
                                 for entry in &tree.entries {
                                     if options.strict {
-                                        if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.contains('/') || entry.name.contains('\\') {
+                                        if crate::path_check::validate_component(&entry.name)
+                                            .is_err()
+                                            || crate::path_check::validate_worktree_path(
+                                                &entry.name,
+                                            )
+                                            .is_err()
+                                        {
                                             obj_problems.push(Problem {
                                                 severity: ProblemSeverity::Error,
                                                 code: "TREE_INVALID_ENTRY_NAME",
-                                                message: format!("Tree {} has invalid entry name: {:?}", hash, entry.name),
+                                                message: format!(
+                                                    "Tree {} has invalid entry name: {:?}",
+                                                    hash, entry.name
+                                                ),
                                                 target: hash.clone(),
                                             });
                                         }
@@ -217,7 +244,10 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
                                             obj_problems.push(Problem {
                                                 severity: ProblemSeverity::Error,
                                                 code: "TREE_DUPLICATE_ENTRY",
-                                                message: format!("Tree {} contains duplicate entry name: {}", hash, entry.name),
+                                                message: format!(
+                                                    "Tree {} contains duplicate entry name: {}",
+                                                    hash, entry.name
+                                                ),
                                                 target: hash.clone(),
                                             });
                                         }
@@ -225,7 +255,10 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
                                             obj_problems.push(Problem {
                                                 severity: ProblemSeverity::Error,
                                                 code: "INVALID_HASH_SYNTAX",
-                                                message: format!("Tree {} has invalid object hash: {}", hash, entry.object_hash),
+                                                message: format!(
+                                                    "Tree {} has invalid object hash: {}",
+                                                    hash, entry.object_hash
+                                                ),
                                                 target: entry.object_hash.clone(),
                                             });
                                         }
@@ -238,7 +271,10 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
                                             obj_problems.push(Problem {
                                                 severity: ProblemSeverity::Error,
                                                 code: "TREE_UNKNOWN_OBJECT_TYPE",
-                                                message: format!("Unknown entry type '{}' in tree {}", other, hash),
+                                                message: format!(
+                                                    "Unknown entry type '{}' in tree {}",
+                                                    other, hash
+                                                ),
                                                 target: hash.clone(),
                                             });
                                             ObjectType::Blob
@@ -251,7 +287,10 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
                                 obj_problems.push(Problem {
                                     severity: ProblemSeverity::Error,
                                     code: "CORRUPT_TREE_OBJECT",
-                                    message: format!("Tree {} JSON deserialization failed: {}", hash, e),
+                                    message: format!(
+                                        "Tree {} JSON deserialization failed: {}",
+                                        hash, e
+                                    ),
                                     target: hash.clone(),
                                 });
                             }
@@ -259,64 +298,18 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
                     }
                     ObjectType::Commit => {
                         commits_checked.fetch_add(1, Ordering::Relaxed);
-                        match serde_json::from_slice::<serde_json::Value>(bytes) {
-                            Ok(val) => {
-                                // Extract tree
-                                if let Some(tree_hash) = val.get("tree").and_then(|t| t.as_str()) {
-                                    if options.strict && !is_valid_hex_hash(tree_hash) {
-                                        obj_problems.push(Problem {
-                                            severity: ProblemSeverity::Error,
-                                            code: "INVALID_HASH_SYNTAX",
-                                            message: format!("Commit {} has invalid tree hash: {}", hash, tree_hash),
-                                            target: tree_hash.to_string(),
-                                        });
-                                    }
-                                    children.push((tree_hash.to_string(), ObjectType::Tree));
-                                } else {
-                                    obj_problems.push(Problem {
-                                        severity: ProblemSeverity::Error,
-                                        code: "COMMIT_MISSING_TREE",
-                                        message: format!("Commit {} missing required 'tree' field", hash),
-                                        target: hash.clone(),
-                                    });
-                                }
-
-                                // Extract parents
-                                if let Some(parents_array) = val.get("parents").and_then(|p| p.as_array()) {
-                                    for parent in parents_array {
-                                        if let Some(p_hash) = parent.as_str() {
-                                            if options.strict && !is_valid_hex_hash(p_hash) {
-                                                obj_problems.push(Problem {
-                                                    severity: ProblemSeverity::Error,
-                                                    code: "INVALID_HASH_SYNTAX",
-                                                    message: format!("Commit {} parent has invalid hash syntax: {}", hash, p_hash),
-                                                    target: p_hash.to_string(),
-                                                });
-                                            }
-                                            children.push((p_hash.to_string(), ObjectType::Commit));
-                                        }
-                                    }
-                                } else if let Some(parent_str) = val.get("parent").and_then(|p| p.as_str()) {
-                                    // Legacy single parent
-                                    children.push((parent_str.to_string(), ObjectType::Commit));
-                                }
-
-                                if options.strict {
-                                    if val.get("message").and_then(|m| m.as_str()).is_none() {
-                                        obj_problems.push(Problem {
-                                            severity: ProblemSeverity::Warning,
-                                            code: "COMMIT_MISSING_MESSAGE",
-                                            message: format!("Commit {} has no message field", hash),
-                                            target: hash.clone(),
-                                        });
-                                    }
-                                }
+                        match crate::commit::parse_commit(bytes, hash) {
+                            Ok((commit, _)) => {
+                                children.push((commit.tree, ObjectType::Tree));
+                                children.extend(
+                                    commit.parents.into_iter().map(|p| (p, ObjectType::Commit)),
+                                );
                             }
                             Err(e) => {
                                 obj_problems.push(Problem {
                                     severity: ProblemSeverity::Error,
                                     code: "CORRUPT_COMMIT_OBJECT",
-                                    message: format!("Commit {} JSON deserialization failed: {}", hash, e),
+                                    message: format!("Invalid commit {hash}: {e:#}"),
                                     target: hash.clone(),
                                 });
                             }
@@ -335,19 +328,23 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
         .collect();
 
     // Aggregate verification problems and build graph structures
-    let mut adj: HashMap<String, Vec<(String, ObjectType)>> = HashMap::new();
-    let mut incoming_count: HashMap<String, usize> = HashMap::new();
+    let mut adj = HashMap::new();
+    let mut incoming = HashSet::new();
 
     for p in &parsed_results {
         problems.extend(p.problems.clone());
-        adj.insert(p.hash.clone(), p.children.clone());
+        adj.insert((p.hash.clone(), p.obj_type), &p.children);
 
         for (child_hash, expected_type) in &p.children {
-            *incoming_count.entry(child_hash.clone()).or_insert(0) += 1;
+            let key = (child_hash.clone(), *expected_type);
+            incoming.insert(key.clone());
+            if disk_map.contains_key(&key) {
+                continue;
+            }
 
             // Check if child exists on disk and matches expected type
-            match disk_map.get(child_hash) {
-                Some((actual_type, _)) => {
+            match types.get(child_hash.as_str()) {
+                Some(actual_type) => {
                     if *actual_type != *expected_type {
                         problems.push(Problem {
                             severity: ProblemSeverity::Error,
@@ -377,9 +374,13 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
 
     // Check root references existence
     for (root_hash, root_desc, expected_type) in &root_refs {
-        *incoming_count.entry(root_hash.clone()).or_insert(0) += 1;
-        match disk_map.get(root_hash) {
-            Some((actual_type, _)) => {
+        let key = (root_hash.clone(), *expected_type);
+        incoming.insert(key.clone());
+        if disk_map.contains_key(&key) {
+            continue;
+        }
+        match types.get(root_hash.as_str()) {
+            Some(actual_type) => {
                 if *actual_type != *expected_type {
                     problems.push(Problem {
                         severity: ProblemSeverity::Error,
@@ -407,22 +408,17 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
     }
 
     // 4. Reachability traversal (BFS from all valid root refs)
-    let mut reachable: HashSet<String> = HashSet::new();
-    let mut queue: Vec<String> = Vec::new();
-
-    for (root_hash, _, _) in &root_refs {
-        if disk_map.contains_key(root_hash) && reachable.insert(root_hash.clone()) {
-            queue.push(root_hash.clone());
-        }
-    }
+    let mut reachable = HashSet::new();
+    let mut queue: Vec<_> = root_refs
+        .iter()
+        .map(|(hash, _, kind)| (hash.clone(), *kind))
+        .collect();
 
     while let Some(current) = queue.pop() {
-        if let Some(children) = adj.get(&current) {
-            for (child_hash, _) in children {
-                if disk_map.contains_key(child_hash) && reachable.insert(child_hash.clone()) {
-                    queue.push(child_hash.clone());
-                }
-            }
+        if reachable.insert(current.clone())
+            && let Some(children) = adj.get(&current)
+        {
+            queue.extend(children.iter().cloned());
         }
     }
 
@@ -433,14 +429,14 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
     let mut dangling_objs = Vec::new();
 
     for (hash, obj_type, _) in &disk_objects {
-        if !reachable.contains(hash) {
+        let key = (hash.clone(), *obj_type);
+        if !reachable.contains(&key) {
             unreachable_objs.push(DanglingObject {
                 object_type: *obj_type,
                 hash: hash.clone(),
             });
 
-            let in_refs = incoming_count.get(hash).copied().unwrap_or(0);
-            if in_refs == 0 {
+            if !incoming.contains(&key) {
                 dangling_objs.push(DanglingObject {
                     object_type: *obj_type,
                     hash: hash.clone(),
@@ -455,24 +451,28 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
 
     // 6. Handle --lost-found
     let mut lost_found_written = Vec::new();
-    if options.lost_found && !dangling_objs.is_empty() {
-        let lost_found_dir = repo_path.join("lost-found");
-        let commits_dir = lost_found_dir.join("commits");
-        let other_dir = lost_found_dir.join("other");
+    if options.lost_found
+        && !dangling_objs.is_empty()
+        && !problems
+            .iter()
+            .any(|p| p.severity == ProblemSeverity::Error)
+    {
+        let commits_dir = safe_join(repo_path, "lost-found/commits")?;
+        let other_dir = safe_join(repo_path, "lost-found/other")?;
 
         fs::create_dir_all(&commits_dir)?;
         fs::create_dir_all(&other_dir)?;
 
         for obj in &dangling_objs {
-            if let Some((_, src_path)) = disk_map.get(&obj.hash) {
+            if let Some(src_path) = disk_map.get(&(obj.hash.clone(), obj.object_type)) {
                 let dest_dir = if obj.object_type == ObjectType::Commit {
                     &commits_dir
                 } else {
                     &other_dir
                 };
-                let dest_path = dest_dir.join(&obj.hash);
+                let dest_path = safe_join(dest_dir, &obj.hash)?;
                 if !dest_path.exists() {
-                    fs::copy(src_path, &dest_path)?;
+                    crate::state::index::write_bytes_atomic(&dest_path, &fs::read(src_path)?)?;
                     lost_found_written.push(format!(
                         "{}: {}",
                         obj.object_type,
@@ -517,145 +517,7 @@ pub fn run_fsck(repo_path: &Path, options: &FsckOptions) -> Result<FsckReport> {
 }
 
 fn is_valid_hex_hash(s: &str) -> bool {
-    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// Discover all root reference targets:
-/// (Target Hash, Description/RefName, Expected Target Object Type)
-fn discover_roots(
-    repo_path: &Path,
-    problems: &mut Vec<Problem>,
-) -> Vec<(String, String, ObjectType)> {
-    let mut roots = Vec::new();
-
-    // 1. HEAD
-    let head_path = repo_path.join("HEAD");
-    if head_path.exists() {
-        match fs::read_to_string(&head_path) {
-            Ok(content) => {
-                let trimmed = content.trim();
-                if let Some(target_ref) = trimmed.strip_prefix("ref: ") {
-                    let ref_path = repo_path.join(target_ref.trim());
-                    if ref_path.exists() {
-                        match fs::read_to_string(&ref_path) {
-                            Ok(hash) => {
-                                let h = hash.trim();
-                                if !h.is_empty() {
-                                    roots.push((
-                                        h.to_string(),
-                                        format!("HEAD -> {}", target_ref.trim()),
-                                        ObjectType::Commit,
-                                    ));
-                                }
-                            }
-                            Err(e) => problems.push(Problem {
-                                severity: ProblemSeverity::Error,
-                                code: "REF_READ_ERROR",
-                                message: format!(
-                                    "Failed to read ref {}: {}",
-                                    ref_path.display(),
-                                    e
-                                ),
-                                target: target_ref.trim().to_string(),
-                            }),
-                        }
-                    }
-                } else if !trimmed.is_empty() {
-                    // Detached HEAD
-                    roots.push((
-                        trimmed.to_string(),
-                        "HEAD (detached)".to_string(),
-                        ObjectType::Commit,
-                    ));
-                }
-            }
-            Err(e) => problems.push(Problem {
-                severity: ProblemSeverity::Error,
-                code: "HEAD_READ_ERROR",
-                message: format!("Failed to read HEAD: {}", e),
-                target: "HEAD".to_string(),
-            }),
-        }
-    } else {
-        problems.push(Problem {
-            severity: ProblemSeverity::Warning,
-            code: "HEAD_MISSING",
-            message: "HEAD file does not exist".to_string(),
-            target: "HEAD".to_string(),
-        });
-    }
-
-    // 2. All branches under refs/heads/
-    let heads_dir = repo_path.join("refs").join("heads");
-    if heads_dir.exists() {
-        collect_ref_files(&heads_dir, "refs/heads", &mut roots, problems);
-    }
-
-    // 3. All remotes under refs/remotes/
-    let remotes_dir = repo_path.join("refs").join("remotes");
-    if remotes_dir.exists() {
-        collect_ref_files(&remotes_dir, "refs/remotes", &mut roots, problems);
-    }
-
-    // 4. MERGE_HEAD if present
-    let merge_head_path = repo_path.join("MERGE_HEAD");
-    if merge_head_path.exists() {
-        if let Ok(content) = fs::read_to_string(&merge_head_path) {
-            let h = content.trim();
-            if !h.is_empty() {
-                roots.push((h.to_string(), "MERGE_HEAD".to_string(), ObjectType::Commit));
-            }
-        }
-    }
-
-    // 5. Index entries (blobs staged in index are roots of reachability)
-    if let Ok(index) = Index::load(repo_path) {
-        for (path, entry) in index.entries {
-            roots.push((
-                entry.blob_hash.clone(),
-                format!("index:{}", path),
-                ObjectType::Blob,
-            ));
-        }
-    }
-
-    roots
-}
-
-fn collect_ref_files(
-    dir: &Path,
-    prefix: &str,
-    roots: &mut Vec<(String, String, ObjectType)>,
-    problems: &mut Vec<Problem>,
-) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let ref_name = format!("{}/{}", prefix, file_name);
-
-            if path.is_dir() {
-                collect_ref_files(&path, &ref_name, roots, problems);
-            } else if path.is_file() {
-                match fs::read_to_string(&path) {
-                    Ok(content) => {
-                        let hash = content.trim();
-                        if !hash.is_empty() {
-                            roots.push((hash.to_string(), ref_name, ObjectType::Commit));
-                        }
-                    }
-                    Err(e) => {
-                        problems.push(Problem {
-                            severity: ProblemSeverity::Error,
-                            code: "REF_READ_ERROR",
-                            message: format!("Failed to read ref file {}: {}", path.display(), e),
-                            target: ref_name,
-                        });
-                    }
-                }
-            }
-        }
-    }
+    crate::path_check::validate_object_hash(s).is_ok()
 }
 
 /// Discovers all objects in .rusty/objects/{blobs,trees,commits}
@@ -664,7 +526,6 @@ fn scan_disk_objects(
     problems: &mut Vec<Problem>,
 ) -> Vec<(String, ObjectType, PathBuf)> {
     let mut objects = Vec::new();
-    let objects_dir = repo_path.join("objects");
 
     let subdirs = [
         ("blobs", ObjectType::Blob),
@@ -673,18 +534,15 @@ fn scan_disk_objects(
     ];
 
     for (subdir, obj_type) in subdirs {
-        let dir = objects_dir.join(subdir);
-        if !dir.exists() {
-            continue;
-        }
-
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
+        let result = (|| -> Result<()> {
+            let dir = safe_join(repo_path, &format!("objects/{subdir}"))?;
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
                 let path = entry.path();
-                if path.is_file() {
+                if entry.file_type()?.is_file() {
                     let file_name = match path.file_name().and_then(|n| n.to_str()) {
                         Some(name) => name.to_string(),
-                        None => continue,
+                        None => anyhow::bail!("Invalid object name: {}", path.display()),
                     };
 
                     // Check for invalid filenames or stray files in objects dir
@@ -701,8 +559,19 @@ fn scan_disk_objects(
                     }
 
                     objects.push((file_name, obj_type, path));
+                } else {
+                    anyhow::bail!("Not a regular object: {}", path.display());
                 }
             }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            problems.push(Problem {
+                severity: ProblemSeverity::Error,
+                code: "OBJECT_READ_ERROR",
+                message: e.to_string(),
+                target: subdir.into(),
+            });
         }
     }
 
@@ -842,6 +711,76 @@ mod tests {
         let path = repo_path.join("objects").join("commits").join(&hash);
         fs::write(path, data).unwrap();
         hash
+    }
+
+    #[test]
+    fn same_digest_in_distinct_stores_has_independent_reachability() {
+        let (_dir, repo) = setup_test_repo();
+        let tree = write_tree(&repo, &[]);
+        let bytes = fs::read(repo.join("objects/trees").join(&tree)).unwrap();
+        assert_eq!(write_blob(&repo, &bytes), tree);
+        let commit = write_commit(&repo, &tree, &[], "tip");
+        fs::write(repo.join("refs/heads/main"), commit).unwrap();
+        let report = run_fsck(&repo, &FsckOptions::default()).unwrap();
+        assert!(report.is_clean);
+        assert_eq!(report.stats.unreachable_objects_count, 1);
+        assert_eq!(report.dangling[0].object_type, ObjectType::Blob);
+        assert_eq!(report.dangling[0].hash, tree);
+    }
+
+    #[test]
+    fn retains_each_rebase_position_reset_pointer_and_ledger_history() {
+        let (_dir, repo) = setup_test_repo();
+        let tree = write_tree(&repo, &[]);
+        let tip = |label| write_commit(&repo, &tree, &[], label);
+        let state = serde_json::json!({
+            "orig_branch_ref":"refs/heads/topic", "orig_head":tip("orig"), "onto":tip("onto"),
+            "current_head":tip("current"), "current_commit":tip("paused"), "remaining":[tip("pending")],
+            "conflicts":[], "skipped_commits":0, "replayed_commits":1
+        });
+        fs::write(repo.join("REBASE_STATE"), state.to_string()).unwrap();
+        let record = serde_json::json!({"schema_version":1,"operation_id":"op-1","timestamp_unix_ms":0,
+            "from_commit":tip("before"),"to_commit":tip("after"),"ref_name":"refs/heads/main"});
+        fs::create_dir_all(repo.join("refs/recover")).unwrap();
+        fs::write(repo.join("refs/recover/last-reset"), record.to_string()).unwrap();
+        let history = serde_json::json!({"schema_version":1,"operation_id":"op-0","timestamp_unix_ms":0,
+            "command_args":[],"from_commit":tip("earlier"),"to_commit":tip("later"),
+            "destinations":{"move_ref":true,"index":false,"worktree":false},"changed_paths":[],
+            "status":"completed","recovered":false});
+        fs::create_dir(repo.join("ledger")).unwrap();
+        fs::write(repo.join("ledger/operations.jsonl"), history.to_string()).unwrap();
+        let report = run_fsck(&repo, &FsckOptions::default()).unwrap();
+        assert!(report.is_clean, "{:?}", report.problems);
+        assert_eq!(report.stats.commits_checked, 9);
+        assert_eq!(report.stats.unreachable_objects_count, 0);
+    }
+
+    #[test]
+    fn malformed_roots_block_lost_found() {
+        let (_dir, repo) = setup_test_repo();
+        write_blob(&repo, b"might be stashed");
+        fs::write(repo.join("index"), "{").unwrap();
+        fs::write(repo.join("stashes.json"), "{").unwrap();
+        fs::create_dir(repo.join("refs/tags")).unwrap();
+        fs::write(repo.join("refs/tags/bad"), "not-a-hash").unwrap();
+        let report = run_fsck(
+            &repo,
+            &FsckOptions {
+                lost_found: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!report.is_clean);
+        assert_eq!(
+            report
+                .problems
+                .iter()
+                .filter(|p| p.code == "ROOT_READ_ERROR")
+                .count(),
+            3
+        );
+        assert!(!repo.join("lost-found").exists());
     }
 
     #[test]

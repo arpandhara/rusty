@@ -1,308 +1,235 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use crate::auth::Credentials;
-use crate::path_check::{validate_object_hash, validate_ref_path};
+use crate::auth::RemoteClient;
+use crate::objects::ObjectType as Kind;
+use crate::path_check::{safe_join, validate_component, validate_object_hash};
 use crate::remote;
+#[cfg(test)]
+use crate::state::index::write_bytes_atomic;
 
 pub fn fetch(repo_path: &Path) -> Result<()> {
-    let creds = crate::auth::require_auth()?;
+    let lock = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Normal)?;
+    fetch_locked(repo_path, &lock)
+}
 
+pub(crate) fn fetch_locked(repo_path: &Path, _lock: &crate::state::lock::RepoLock) -> Result<()> {
     let origin = remote::get_remote(repo_path, "origin")?;
+    let creds = crate::auth::require_auth(&origin)?.connect()?;
+    println!("Fetching from {origin}...");
+    let refs = remote::get_all_refs(&origin, &creds)?;
+    let dir = safe_join(repo_path, "refs/remotes/origin")?;
 
-    println!("Fetching from {}...", origin);
-
-    // ------------------------------------------------------------
-    // 1. Get ALL remote branch references
-    // ------------------------------------------------------------
-
-    let remote_refs = remote::get_all_refs(&origin, &creds)?;
-
-    let remote_ref_dir = repo_path.join("refs").join("remotes").join("origin");
-
-    fs::create_dir_all(&remote_ref_dir)?;
-
-    // ------------------------------------------------------------
-    // 2. Empty remote repository
-    // ------------------------------------------------------------
-
-    if remote_refs.is_empty() {
-        println!("Remote repository has no branches.");
-
-        prune_stale_refs(&remote_ref_dir, &remote_refs)?;
-
-        return Ok(());
-    }
-
-    // ------------------------------------------------------------
-    // 3. Download objects for every remote branch using batching
-    // ------------------------------------------------------------
-
-    let mut fetched = HashSet::new();
-
-    for (branch, commit_hash) in &remote_refs {
-        println!("\nFetching origin/{}...", branch);
-
-        fetch_branch_objects_batch(repo_path, &origin, commit_hash, &mut fetched, &creds)?;
-    }
-
-    // ------------------------------------------------------------
-    // 4. Update remote-tracking refs
-    //
-    // Only reached if ALL object fetching succeeded.
-    // This prevents refs from pointing to incomplete history.
-    // ------------------------------------------------------------
-
-    for (branch, commit_hash) in &remote_refs {
-        // The branch name comes from the server's /refs endpoint. It becomes
-        // a file path under refs/remotes/origin, so it must be validated
-        // before it is used (AUDIT finding 2). An invalid name aborts the
-        // ref update; objects fetched earlier stay cached and are reused.
-        validate_ref_path(branch)?;
-
-        let ref_path = remote_ref_dir.join(branch);
-
-        if let Some(parent) = ref_path.parent() {
-            fs::create_dir_all(parent)?;
+    // Validate the entire advertisement and all destinations before publication.
+    for branch in refs.keys() {
+        let path = safe_join(repo_path, &format!("refs/remotes/origin/{branch}"))?;
+        if path.try_exists()? && !path.is_file() {
+            bail!("Invalid tracking ref destination for origin/{branch}");
         }
-
-        fs::write(&ref_path, commit_hash)?;
-
-        println!("Updated origin/{} -> {}", branch, short_hash(commit_hash));
     }
+    fetch_reachable(repo_path, &origin, &creds, refs.values())?;
 
-    // ------------------------------------------------------------
-    // 5. Remove stale remote-tracking refs
-    // ------------------------------------------------------------
-
-    prune_stale_refs(&remote_ref_dir, &remote_refs)?;
-
-    println!("\nFetch complete.");
-
-    Ok(())
-}
-
-// ============================================================
-// REMOVE LOCAL REMOTE-TRACKING BRANCHES THAT NO LONGER EXIST
-// ============================================================
-
-fn prune_stale_refs(remote_ref_dir: &Path, remote_refs: &BTreeMap<String, String>) -> Result<()> {
-    if !remote_ref_dir.exists() {
-        return Ok(());
-    }
-
+    fs::create_dir_all(&dir)?;
     let mut stale = Vec::new();
-
-    collect_ref_files(remote_ref_dir, &mut stale)?;
-
-    for ref_path in stale {
-        let relative = ref_path
-            .strip_prefix(remote_ref_dir)?
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        if !remote_refs.contains_key(&relative) {
-            fs::remove_file(&ref_path)?;
-
-            println!("Pruned origin/{}", relative);
-        }
-    }
-
-    remove_empty_dirs(remote_ref_dir)?;
-
-    Ok(())
-}
-
-// ============================================================
-// FIND ALL REMOTE-TRACKING REF FILES
-// ============================================================
-
-fn collect_ref_files(current: &Path, files: &mut Vec<std::path::PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(current)? {
+    let mut dirs = Vec::new();
+    for entry in walkdir::WalkDir::new(&dir)
+        .min_depth(1)
+        .contents_first(true)
+    {
         let entry = entry?;
         let path = entry.path();
-
-        if path.is_dir() {
-            collect_ref_files(&path, files)?;
-        } else if path.is_file() {
-            files.push(path);
-        }
-    }
-
-    Ok(())
-}
-
-// ============================================================
-// REMOVE EMPTY REMOTE REF DIRECTORIES
-// ============================================================
-
-fn remove_empty_dirs(path: &Path) -> Result<()> {
-    if !path.is_dir() {
-        return Ok(());
-    }
-
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let child = entry.path();
-
-        if child.is_dir() {
-            remove_empty_dirs(&child)?;
-
-            if fs::read_dir(&child)?.next().is_none() {
-                fs::remove_dir(&child)?;
+        if entry.file_type().is_dir() {
+            dirs.push(path.to_owned());
+        } else if entry.file_type().is_file() {
+            let name = path
+                .strip_prefix(&dir)?
+                .to_str()
+                .context("Invalid tracking ref name")?
+                .replace('\\', "/");
+            if !refs.contains_key(&name) {
+                stale.push(name);
             }
+        } else {
+            bail!("Unsafe tracking ref: {}", path.display());
         }
     }
-
+    let mut tx = crate::state::transaction::Transaction::new(repo_path, "fetch refs");
+    for (branch, tip) in &refs {
+        tx.metadata(&format!("refs/remotes/origin/{branch}"), tip.as_bytes());
+    }
+    for branch in &stale {
+        tx.remove(&format!("refs/remotes/origin/{branch}"));
+    }
+    tx.commit()?;
+    for (branch, tip) in refs {
+        println!("Updated origin/{branch} -> {}", &tip[..8]);
+    }
+    for branch in stale {
+        println!("Pruned origin/{branch}");
+    }
+    for path in dirs {
+        if fs::read_dir(&path)?.next().is_none() {
+            fs::remove_dir(path)?;
+        }
+    }
+    println!("\nFetch complete.");
     Ok(())
 }
 
-// ============================================================
-// BATCH OBJECT FETCH ENGINE (N+1 Elimination)
-// ============================================================
+// A cache hit saves a download, never a connectivity check. Deduplicate by
+// (kind, digest): identical bytes may legitimately occur in different stores.
+#[derive(Default)]
+pub(crate) struct Traversal {
+    seen: HashSet<(Kind, String)>,
+    pending: BTreeMap<Kind, Vec<String>>,
+}
 
-fn fetch_branch_objects_batch(
-    repo_path: &Path,
+impl Traversal {
+    pub(crate) fn next_group(&mut self) -> Option<(Kind, Vec<String>)> {
+        self.pending.pop_first()
+    }
+
+    pub(crate) fn enqueue(&mut self, kind: Kind, hash: String) -> Result<()> {
+        validate_object_hash(&hash)?;
+        if self.seen.insert((kind, hash.clone())) {
+            self.pending.entry(kind).or_default().push(hash);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inspect(&mut self, kind: Kind, hash: &str, bytes: &[u8]) -> Result<()> {
+        match kind {
+            Kind::Commit => {
+                let (commit, _) = crate::commit::parse_commit(bytes, hash)?;
+                self.enqueue(Kind::Tree, commit.tree)?;
+                for parent in commit.parents {
+                    self.enqueue(Kind::Commit, parent)?;
+                }
+            }
+            Kind::Tree => {
+                let tree: crate::tree::Tree = serde_json::from_slice(bytes)
+                    .with_context(|| format!("Invalid tree {hash}"))?;
+                let mut names = HashSet::new();
+                for entry in tree.entries {
+                    validate_component(&entry.name)?;
+                    crate::path_check::validate_worktree_path(&entry.name)?;
+                    if !names.insert(entry.name) {
+                        bail!("Unsafe or duplicate entry in tree {hash}");
+                    }
+                    let child = match entry.object_type.as_str() {
+                        "tree" => Kind::Tree,
+                        "blob" => Kind::Blob,
+                        other => bail!("Invalid entry type {other} in tree {hash}"),
+                    };
+                    self.enqueue(child, entry.object_hash)?;
+                }
+            }
+            Kind::Blob => {}
+        }
+        Ok(())
+    }
+}
+
+fn fetch_reachable<'a>(
+    repo: &Path,
     origin: &str,
-    tip_commit: &str,
-    fetched: &mut HashSet<String>,
-    creds: &Credentials,
+    creds: &RemoteClient,
+    tips: impl Iterator<Item = &'a String>,
 ) -> Result<()> {
-    let mut pending_commits = vec![tip_commit.to_string()];
-    let mut pending_trees = Vec::new();
-    let mut pending_blobs = Vec::new();
-
-    // Loop until all levels of commits and trees are resolved
-    while !pending_commits.is_empty() || !pending_trees.is_empty() || !pending_blobs.is_empty() {
-        // 1. Process Commits
-        if !pending_commits.is_empty() {
-            let to_fetch: Vec<String> = pending_commits
-                .drain(..)
-                .filter(|h| !fetched.contains(h) && !object_exists_locally(repo_path, "commits", h))
-                .collect();
-
-            if !to_fetch.is_empty() {
-                let fetched_objs = remote::get_objects_batch(origin, &to_fetch, creds)?;
-                for obj in fetched_objs {
-                    let data = obj.bytes()?;
-                    save_object_locally(repo_path, "commits", &obj.hash, &data)?;
-                    fetched.insert(obj.hash.clone());
-                    println!("  + downloaded commit {}", short_hash(&obj.hash));
+    let mut walk = Traversal::default();
+    for tip in tips {
+        walk.enqueue(Kind::Commit, tip.clone())?;
+    }
+    while let Some((kind, hashes)) = walk.next_group() {
+        let name = kind.name();
+        let object_path = |hash: &str| safe_join(repo, &format!("objects/{name}s/{hash}"));
+        for chunk in hashes.chunks(100) {
+            let mut missing = Vec::new();
+            for hash in chunk {
+                let path = object_path(hash)?;
+                if !path.try_exists()? {
+                    missing.push(hash.clone());
+                    continue;
                 }
-            }
-
-            // Inspect all newly available commits to discover trees and parents
-            let commits_to_inspect: Vec<String> = fetched
-                .iter()
-                .filter(|h| object_exists_locally(repo_path, "commits", h))
-                .cloned()
-                .collect();
-
-            for c_hash in commits_to_inspect {
-                if let Ok(commit) = crate::commit::get_commit(repo_path, &c_hash) {
-                    if !fetched.contains(&commit.tree)
-                        && !object_exists_locally(repo_path, "trees", &commit.tree)
-                    {
-                        pending_trees.push(commit.tree);
+                if !path.is_file() {
+                    bail!("Invalid cached {name} {hash}");
+                }
+                if kind == Kind::Blob {
+                    if crate::objects::hash_file(&path)? != *hash {
+                        bail!("Corrupt cached {name} {hash}");
                     }
-                    for parent in commit.parents {
-                        if !fetched.contains(&parent)
-                            && !object_exists_locally(repo_path, "commits", &parent)
-                        {
-                            pending_commits.push(parent);
-                        }
-                    }
+                    continue;
                 }
+                let bytes = fs::read(path)?;
+                if crate::objects::hash_bytes(&bytes) != *hash {
+                    bail!("Corrupt cached {name} {hash}");
+                }
+                walk.inspect(kind, hash, &bytes)?;
             }
-        }
-
-        // 2. Process Trees
-        if !pending_trees.is_empty() {
-            let to_fetch: Vec<String> = pending_trees
-                .drain(..)
-                .filter(|h| !fetched.contains(h) && !object_exists_locally(repo_path, "trees", h))
-                .collect();
-
-            if !to_fetch.is_empty() {
-                let fetched_objs = remote::get_objects_batch(origin, &to_fetch, creds)?;
-                for obj in fetched_objs {
-                    let data = obj.bytes()?;
-                    save_object_locally(repo_path, "trees", &obj.hash, &data)?;
-                    fetched.insert(obj.hash.clone());
-                    println!("  + downloaded tree {}", short_hash(&obj.hash));
-
-                    // Inspect tree for child trees and blobs
-                    if let Ok(tree) = serde_json::from_slice::<crate::tree::Tree>(&data) {
-                        for entry in tree.entries {
-                            if entry.object_type == "tree" {
-                                if !fetched.contains(&entry.object_hash)
-                                    && !object_exists_locally(
-                                        repo_path,
-                                        "trees",
-                                        &entry.object_hash,
-                                    )
-                                {
-                                    pending_trees.push(entry.object_hash);
-                                }
-                            } else if entry.object_type == "blob" {
-                                if !fetched.contains(&entry.object_hash)
-                                    && !object_exists_locally(
-                                        repo_path,
-                                        "blobs",
-                                        &entry.object_hash,
-                                    )
-                                {
-                                    pending_blobs.push(entry.object_hash);
-                                }
-                            }
-                        }
-                    }
-                }
+            for (hash, bytes) in remote::get_objects_batch(origin, name, &missing, creds)? {
+                walk.inspect(kind, &hash, &bytes)?;
+                crate::objects::publish(repo, &format!("{name}s"), &bytes)?;
             }
-        }
-
-        // 3. Process Blobs in Batches
-        if !pending_blobs.is_empty() {
-            let to_fetch: Vec<String> = pending_blobs
-                .drain(..)
-                .filter(|h| !fetched.contains(h) && !object_exists_locally(repo_path, "blobs", h))
-                .collect();
-
-            // Chunk blob fetches into batches of 100
-            for chunk in to_fetch.chunks(100) {
-                let fetched_objs = remote::get_objects_batch(origin, chunk, creds)?;
-                for obj in fetched_objs {
-                    let data = obj.bytes()?;
-                    save_object_locally(repo_path, "blobs", &obj.hash, &data)?;
-                    fetched.insert(obj.hash.clone());
-                }
-                println!("  + batch downloaded {} blobs", chunk.len());
+            if !missing.is_empty() {
+                println!("  + downloaded {} {name} object(s)", missing.len());
             }
         }
     }
-
     Ok(())
 }
 
-fn object_exists_locally(repo_path: &Path, dir: &str, hash: &str) -> bool {
-    repo_path.join("objects").join(dir).join(hash).exists()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::hash_bytes;
+    use serde_json::json;
 
-fn save_object_locally(repo_path: &Path, dir: &str, hash: &str, data: &[u8]) -> Result<()> {
-    // The hash comes from the download response and becomes part of a file
-    // path under .rusty/objects — validate its shape first (AUDIT finding 2).
-    validate_object_hash(hash)?;
-
-    let dest = repo_path.join("objects").join(dir).join(hash);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+    #[test]
+    fn cached_legacy_parents_and_same_digest_in_two_stores_are_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = |kind: &str, value: serde_json::Value| {
+            let bytes = value.to_string();
+            let hash = hash_bytes(bytes.as_bytes());
+            write_bytes_atomic(
+                &root.join(format!("objects/{kind}s/{hash}")),
+                bytes.as_bytes(),
+            )
+            .unwrap();
+            hash
+        };
+        let empty = store("tree", json!({"entries":[]}));
+        store("blob", json!({"entries":[]}));
+        let tree = store(
+            "tree",
+            json!({"entries":[
+                {"name":"empty","object_type":"tree","object_hash":empty},
+                {"name":"data","object_type":"blob","object_hash":empty}
+            ]}),
+        );
+        let parent = store("commit", json!({"message":"parent","tree":tree}));
+        let tip = store(
+            "commit",
+            json!({"message":"tip","tree":empty,"parent":parent}),
+        );
+        let creds = crate::auth::Credentials {
+            email: String::new(),
+            token: String::new(),
+            server: "http://localhost".into(),
+            username: None,
+        }
+        .connect()
+        .unwrap();
+        let check = || fetch_reachable(root, "", &creds, std::iter::once(&tip));
+        check().unwrap();
+        fs::write(root.join("objects/blobs").join(empty), b"damaged").unwrap();
+        assert!(
+            check()
+                .unwrap_err()
+                .to_string()
+                .contains("Corrupt cached blob")
+        );
     }
-    fs::write(dest, data)?;
-    Ok(())
-}
-
-fn short_hash(hash: &str) -> &str {
-    &hash[..8.min(hash.len())]
 }

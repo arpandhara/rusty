@@ -5,7 +5,7 @@
 //! warning; `kg.required = true` turns it into an error so CI notices. A panic
 //! is caught at the boundary and can never unwind through the VCS operation.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
@@ -15,46 +15,65 @@ use super::changes;
 use super::config::KgConfig;
 use super::repo_root;
 
-/// Metadata key holding a resumable catch-up plan between hook runs.
 const CATCH_UP_META_KEY: &str = "catch_up_plan";
-/// Version tag for the persisted plan format.
-const CATCH_UP_PLAN_VERSION: u32 = 1;
-/// Maximum number of changed paths applied by one hook invocation.
-///
-/// A larger tree diff is resumed on subsequent hooks (or an explicit repeated
-/// hook) with the same cursor base. This keeps per-hook work bounded while
-/// retaining the net tree-diff semantics of a single reconcile.
+const EXCLUSIONS: &str = "excluded_blobs";
 const DEFAULT_CATCH_UP_FILES: usize = 64;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct CatchUpPlan {
-    version: u32,
-    target_commit: String,
-    base_commit: Option<String>,
-    processed: BTreeSet<String>,
-    had_skipped_non_utf8: bool,
+type Paths = BTreeMap<String, String>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub(super) struct CatchUpPlan {
+    pub target_commit: String,
+    pub remaining: usize,
+    pub failures: Paths,
 }
 
-fn load_catch_up_plan(engine: &kg::Engine) -> Option<CatchUpPlan> {
-    let text = engine.store().get_meta(CATCH_UP_META_KEY).ok().flatten()?;
-    let plan: CatchUpPlan = serde_json::from_str(&text).ok()?;
-    (plan.version == CATCH_UP_PLAN_VERSION).then_some(plan)
+pub(super) fn exclusions(store: &kg::GraphStore) -> Result<Paths> {
+    Ok(store
+        .get_meta(EXCLUSIONS)?
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?
+        .unwrap_or_default())
 }
 
-fn store_catch_up_progress(engine: &kg::Engine, plan: &CatchUpPlan) -> Result<()> {
-    let json = serde_json::to_string(plan)?;
+pub(super) fn pending(store: &kg::GraphStore) -> Result<Option<CatchUpPlan>> {
+    // Version-one progress only knew processed paths. Its presence still
+    // blocks freshness, but reconciliation always derives work from the store.
+    Ok(store
+        .get_meta(CATCH_UP_META_KEY)?
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?)
+}
+
+pub(super) fn fresh(
+    repo: &Path,
+    config: &KgConfig,
+    store: &kg::GraphStore,
+    head: Option<&str>,
+) -> Result<bool> {
+    let Some(head) = head else { return Ok(false) };
+    if store.last_commit()?.as_deref() != Some(head)
+        || store.get_meta("snapshot_kind")?.as_deref() != Some("committed")
+        || store.get_meta(kg::META_GRAPH_STALE)?.as_deref() != Some("false")
+        || pending(store)?.is_some()
+        || !exclusions(store)?.is_empty()
+        || stale_sentinel_path(repo_root(repo), config).try_exists()?
+    {
+        return Ok(false);
+    }
+    let commit = crate::commit::get_commit(repo, head)?;
+    let files = crate::tree::load_tree_files(repo, &commit.tree)?;
+    Ok(store.replayable_manifest()? == changes::committed_manifest(repo, config, &files)?)
+}
+
+pub(super) fn worktree(engine: &kg::Engine) -> Result<()> {
     let mut batch = kg::WriteBatch::new();
-    batch.set_meta(CATCH_UP_META_KEY, json);
+    batch.set_meta("snapshot_kind", "worktree");
     batch.set_meta(kg::META_GRAPH_STALE, "true");
-    engine.store().write_batch(&batch)?;
-    Ok(())
-}
-
-fn finish_catch_up(engine: &kg::Engine, target_commit: &str, stale: bool) -> Result<()> {
-    let mut batch = kg::WriteBatch::new();
-    batch.set_meta(kg::META_LAST_COMMIT, target_commit);
-    batch.set_meta(kg::META_GRAPH_STALE, if stale { "true" } else { "false" });
-    batch.remove_meta(CATCH_UP_META_KEY);
+    for key in [kg::META_LAST_COMMIT, CATCH_UP_META_KEY, EXCLUSIONS] {
+        batch.remove_meta(key);
+    }
     engine.store().write_batch(&batch)?;
     Ok(())
 }
@@ -126,7 +145,7 @@ fn record_stale_sentinel(repo_root: &Path, config: &KgConfig) {
     }
 }
 
-fn clear_stale_sentinel(repo_root: &Path, config: &KgConfig) {
+pub(super) fn clear_stale_sentinel(repo_root: &Path, config: &KgConfig) {
     let path = stale_sentinel_path(repo_root, config);
     if path.exists() {
         let _ = std::fs::remove_file(&path);
@@ -159,152 +178,149 @@ pub(crate) fn reconcile_to_commit_with_limit(
     config: &KgConfig,
     max_files_per_run: usize,
 ) -> Result<()> {
-    let max_files_per_run = max_files_per_run.max(1);
     let root = repo_root(repo_path);
-    let target = crate::commit::get_commit(repo_path, target_hash)?;
-    let mut engine = match open_engine(root, config) {
-        Ok(engine) => engine,
-        Err(error) => {
-            record_stale_sentinel(root, config);
-            return Err(error);
-        }
-    };
-
-    let base_cursor = engine.store().last_commit().ok().flatten();
-    let cursor_tree = base_cursor
-        .as_deref()
-        .and_then(|hash| crate::commit::get_commit(repo_path, hash).ok())
-        .map(|commit| commit.tree);
-
-    let target_files = crate::tree::load_tree_files(repo_path, &target.tree)?;
-    let cursor_files = match cursor_tree.as_deref() {
-        Some(tree) => crate::tree::load_tree_files(repo_path, tree)?,
-        None => std::collections::BTreeMap::new(),
-    };
-
-    let diff = changes::diff_tree_maps(&cursor_files, &target_files);
-    if diff.is_empty() {
-        if !changes::verify_tree_manifest_from_files(&engine, &target_files)? {
-            engine.index_repository()?;
-        }
-        finish_catch_up(&engine, target_hash, false)?;
-        clear_stale_sentinel(root, config);
-        return Ok(());
-    }
-
-    // Keep the exact ordering used by `build_hook_changes_from_files`:
-    // deletions, then additions, then modifications, each sorted. Splitting
-    // this sequence across hook runs preserves single-shot semantics.
-    let ordered_paths: Vec<String> = diff
-        .deleted
-        .iter()
-        .chain(&diff.added)
-        .chain(&diff.modified)
-        .cloned()
-        .collect();
-
-    let mut processed = BTreeSet::new();
-    let mut had_skipped_non_utf8 = false;
-    if let Some(plan) = load_catch_up_plan(&engine)
-        && plan.target_commit == target_hash
-        && plan.base_commit == base_cursor
-    {
-        processed = plan.processed;
-        had_skipped_non_utf8 = plan.had_skipped_non_utf8;
-    }
-
-    let pending: Vec<String> = ordered_paths
-        .iter()
-        .filter(|path| !processed.contains(*path))
-        .cloned()
-        .collect();
-    if pending.is_empty() {
-        finish_catch_up(&engine, target_hash, had_skipped_non_utf8)?;
-        if had_skipped_non_utf8 {
+    let result = (|| {
+        let target = crate::commit::get_commit(repo_path, target_hash)?;
+        let files = crate::tree::load_tree_files(repo_path, &target.tree)?;
+        kg::init_kg_repository_with_store(root, Some(&config.store_dir))?;
+        let mut engine = open_engine(root, config)?;
+        sync_snapshot(
+            &mut engine,
+            repo_path,
+            config,
+            target_hash,
+            &files,
+            max_files_per_run,
+        )?;
+        if engine.store().is_stale()? {
             record_stale_sentinel(root, config);
         } else {
             clear_stale_sentinel(root, config);
         }
-        return Ok(());
+        Ok(())
+    })();
+    if result.is_err() {
+        record_stale_sentinel(root, config);
     }
+    result.map_err(|error: anyhow::Error| {
+        if event == kg::HookEvent::Manual {
+            error
+        } else {
+            anyhow!(
+                "VCS operation completed at {target_hash}, but graph synchronization failed: \
+                 {error:#}; retry with `rusty graph hook`"
+            )
+        }
+    })
+}
 
-    let selected: BTreeSet<String> = pending.into_iter().take(max_files_per_run).collect();
-    let chunk_diff = changes::TreeDiff {
-        deleted: diff
-            .deleted
-            .iter()
-            .filter(|path| selected.contains(*path))
-            .cloned()
-            .collect(),
-        added: diff
-            .added
-            .iter()
-            .filter(|path| selected.contains(*path))
-            .cloned()
-            .collect(),
-        modified: diff
-            .modified
-            .iter()
-            .filter(|path| selected.contains(*path))
-            .cloned()
-            .collect(),
-    };
-    let change_set = changes::build_hook_changes_from_files(
-        &engine,
-        repo_path,
-        &chunk_diff,
-        &target.tree,
-        &target_files,
-    )?;
-    let skipped_non_utf8 = change_set.skipped_non_utf8;
-    if !skipped_non_utf8.is_empty() {
+/// The applied file index and hashes are the checkpoint. A crash between a
+/// file commit and the next plan write cannot hide that file from a new target.
+pub(super) fn sync_snapshot(
+    engine: &mut kg::Engine,
+    repo: &Path,
+    config: &KgConfig,
+    target: &str,
+    files: &Paths,
+    limit: usize,
+) -> Result<()> {
+    let wanted = changes::committed_manifest(repo, config, files)?;
+    let actual = engine.store().replayable_manifest()?;
+    let mut excluded = exclusions(engine.store())?;
+    excluded.retain(|path, hash| wanted.get(path) == Some(hash) && !actual.contains_key(path));
+    let mut expected = wanted.clone();
+    expected.retain(|path, _| !excluded.contains_key(path));
+    let diff = changes::diff_tree_maps(&actual, &expected);
+    let mut paths: Vec<_> = diff
+        .deleted
+        .into_iter()
+        .chain(diff.added)
+        .chain(diff.modified)
+        .collect();
+    let mut plan = pending(engine.store())?
+        .filter(|p| p.target_commit == target)
+        .unwrap_or_default();
+    plan.target_commit = target.to_owned();
+    plan.remaining = paths.len();
+    plan.failures.retain(|path, _| paths.contains(path));
+    // A repeatedly failing path must not starve the rest of a chunked plan.
+    paths.sort_by_key(|path| plan.failures.contains_key(path));
+    let mut start = kg::WriteBatch::new();
+    start.set_meta(CATCH_UP_META_KEY, serde_json::to_string(&plan)?);
+    start.set_meta(kg::META_GRAPH_STALE, "true");
+    start.set_meta("snapshot_kind", "pending");
+    engine.store().write_batch(&start)?;
+    for path in paths.iter().take(limit.max(1)) {
+        let result = (|| -> Result<()> {
+            if let Some(hash) = wanted.get(path) {
+                if let Some(source) = changes::committed_source(repo, hash)? {
+                    engine.update_file_content(path, &source)?;
+                } else {
+                    engine.remove_file(path)?;
+                    excluded.insert(path.clone(), hash.clone());
+                    expected.remove(path);
+                }
+            } else {
+                engine.remove_file(path)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                plan.failures.remove(path);
+                plan.remaining -= 1;
+            }
+            Err(error) => {
+                plan.failures.insert(path.clone(), format!("{error:#}"));
+            }
+        }
+    }
+    let mut finish = kg::WriteBatch::new();
+    if excluded.is_empty() {
+        finish.remove_meta(EXCLUSIONS);
+    } else {
+        finish.set_meta(EXCLUSIONS, serde_json::to_string(&excluded)?);
         eprintln!(
             "warning: knowledge graph skipped {} non-UTF-8 source file(s): {}",
-            skipped_non_utf8.len(),
-            skipped_non_utf8.join(", ")
+            excluded.len(),
+            excluded.keys().cloned().collect::<Vec<_>>().join(", ")
         );
     }
-    let has_changes = !change_set.changes.is_empty();
-    let mut failed_paths = BTreeSet::new();
-    if has_changes {
-        // Deliberately omit `with_commit`: the cursor advances only when the
-        // complete catch-up plan has been applied.
-        let request =
-            kg::HookRequest::new(kg::VcsKind::Rusty, event).with_changes(change_set.changes);
-        let report = engine.run_hook(&request)?;
-        for failure in &report.failures {
-            failed_paths.insert(failure.path.clone());
-        }
-    }
-
-    let current_non_utf8 = !skipped_non_utf8.is_empty();
-    processed.extend(skipped_non_utf8);
-    for path in &selected {
-        if !failed_paths.contains(path) {
-            processed.insert(path.clone());
-        }
-    }
-    let has_non_utf8 = had_skipped_non_utf8 || current_non_utf8;
-    let remaining = ordered_paths.iter().any(|path| !processed.contains(path));
-    if remaining {
-        let plan = CatchUpPlan {
-            version: CATCH_UP_PLAN_VERSION,
-            target_commit: target_hash.to_string(),
-            base_commit: base_cursor,
-            processed,
-            had_skipped_non_utf8: has_non_utf8,
-        };
-        store_catch_up_progress(&engine, &plan)?;
-        record_stale_sentinel(root, config);
+    if plan.remaining == 0 {
+        anyhow::ensure!(
+            engine.store().replayable_manifest()? == expected,
+            "graph does not match the committed file manifest; run `rusty graph rebuild`"
+        );
+        finish.set_meta(kg::META_LAST_COMMIT, target);
+        finish.set_meta(kg::META_REPO_NAME, engine.repo_name());
+        finish.set_meta("snapshot_kind", "committed");
+        finish.set_meta(
+            kg::META_GRAPH_STALE,
+            if excluded.is_empty() { "false" } else { "true" },
+        );
+        finish.remove_meta(CATCH_UP_META_KEY);
     } else {
-        finish_catch_up(&engine, target_hash, has_non_utf8)?;
-        if has_non_utf8 {
-            record_stale_sentinel(root, config);
-        } else {
-            clear_stale_sentinel(root, config);
-        }
+        finish.set_meta(CATCH_UP_META_KEY, serde_json::to_string(&plan)?);
     }
-
+    engine.store().write_batch(&finish)?;
+    if !plan.failures.is_empty() {
+        let messages = plan
+            .failures
+            .iter()
+            .map(|(path, error)| format!("{path}: {error}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        anyhow::bail!(
+            "graph has {} failed path(s): {messages}",
+            plan.failures.len()
+        );
+    }
+    if plan.remaining > 0 {
+        eprintln!(
+            "knowledge graph: {} path(s) pending; run `rusty graph hook` to resume",
+            plan.remaining
+        );
+    }
     Ok(())
 }
 
@@ -430,12 +446,18 @@ mod tests {
     }
 
     fn has_symbol(engine: &kg::Engine, file: &str, name: &str) -> bool {
-        engine.graph().find_nodes_by_file(file).iter().any(|index| {
-            engine
-                .graph()
-                .get_node(*index)
-                .is_some_and(|node| node.name() == name)
-        })
+        engine
+            .graph()
+            .unwrap()
+            .find_nodes_by_file(file)
+            .iter()
+            .any(|index| {
+                engine
+                    .graph()
+                    .unwrap()
+                    .get_node(*index)
+                    .is_some_and(|node| node.name() == name)
+            })
     }
 
     #[test]
@@ -504,13 +526,25 @@ mod tests {
         let config = KgConfig::default();
         {
             let engine = engine(dir.path(), &config);
-            assert!(!engine.graph().find_nodes_by_file("b.rs").is_empty());
+            assert!(
+                !engine
+                    .graph()
+                    .unwrap()
+                    .find_nodes_by_file("b.rs")
+                    .is_empty()
+            );
         }
 
         crate::checkout::checkout(&repo_path, "feature").unwrap();
 
         let engine = engine(dir.path(), &config);
-        assert!(engine.graph().find_nodes_by_file("b.rs").is_empty());
+        assert!(
+            engine
+                .graph()
+                .unwrap()
+                .find_nodes_by_file("b.rs")
+                .is_empty()
+        );
         assert!(has_symbol(&engine, "a.rs", "alpha"));
         assert!(!has_symbol(&engine, "a.rs", "beta"));
         assert_eq!(
@@ -536,8 +570,8 @@ mod tests {
             assert!(!has_symbol(&eng, "a.rs", "alpha"));
         }
 
-        // Restore working tree to `first`'s content and reconcile an empty-diff commit.
-        fs::write(dir.path().join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        // Even a dirty working tree must not enter an empty-diff commit.
+        fs::write(dir.path().join("a.rs"), "pub fn dirty() {}\n").unwrap();
         let first_commit = crate::commit::get_commit(&repo_path, &first).unwrap();
         let empty_commit = crate::commit::Commit {
             tree: first_commit.tree,
@@ -557,6 +591,7 @@ mod tests {
         let eng = engine(dir.path(), &config);
         assert!(has_symbol(&eng, "a.rs", "alpha"));
         assert!(!has_symbol(&eng, "a.rs", "drifted"));
+        assert!(!has_symbol(&eng, "a.rs", "dirty"));
         assert_eq!(
             eng.store().last_commit().unwrap().as_deref(),
             Some(empty_hash.as_str())
@@ -636,7 +671,7 @@ mod tests {
                 assert!(has_symbol(&eng, "a.rs", "alpha"), "{label} setup");
                 assert!(!has_symbol(&eng, "a.rs", "beta"), "{label} setup");
                 assert!(
-                    eng.graph().find_nodes_by_file("b.rs").is_empty(),
+                    eng.graph().unwrap().find_nodes_by_file("b.rs").is_empty(),
                     "{label} setup"
                 );
                 assert_eq!(
@@ -747,9 +782,19 @@ mod tests {
             assert!(eng.store().get_meta(CATCH_UP_META_KEY).unwrap().is_some());
             // Deletion and the first added file were applied; later files and
             // the modification are still pending.
-            assert!(eng.graph().find_nodes_by_file("obsolete.rs").is_empty());
+            assert!(
+                eng.graph()
+                    .unwrap()
+                    .find_nodes_by_file("obsolete.rs")
+                    .is_empty()
+            );
             assert!(has_symbol(&eng, "src/new_00.rs", "fresh_0"));
-            assert!(eng.graph().find_nodes_by_file("src/new_05.rs").is_empty());
+            assert!(
+                eng.graph()
+                    .unwrap()
+                    .find_nodes_by_file("src/new_05.rs")
+                    .is_empty()
+            );
             assert!(has_symbol(&eng, "src/base.rs", "alpha"));
         }
 
@@ -785,7 +830,12 @@ mod tests {
             assert!(!stale_sentinel_path(dir.path(), &config).is_file());
             assert!(eng.store().get_meta(CATCH_UP_META_KEY).unwrap().is_none());
             assert!(has_symbol(&eng, "src/base.rs", "beta"));
-            assert!(eng.graph().find_nodes_by_file("obsolete.rs").is_empty());
+            assert!(
+                eng.graph()
+                    .unwrap()
+                    .find_nodes_by_file("obsolete.rs")
+                    .is_empty()
+            );
             for file_index in 0..6 {
                 assert!(has_symbol(
                     &eng,
@@ -862,6 +912,110 @@ mod tests {
         );
         assert!(eng.store().is_stale().unwrap());
         assert!(stale_sentinel_path(dir.path(), &config).is_file());
+    }
+
+    #[test]
+    fn switching_targets_drops_partial_additions_and_relinks_late_definitions() {
+        let dir = tempdir().unwrap();
+        let repo = crate::repository::init_at(dir.path()).unwrap();
+        let config = KgConfig::default();
+        write_and_stage(dir.path(), &repo, "main.rs", "fn caller() { later(); }\n");
+        let a = crate::commit::create_commit(&repo, "A".into()).unwrap();
+        write_disabled_config(&repo);
+        for n in 0..64 {
+            write_and_stage(
+                dir.path(),
+                &repo,
+                &format!("b{n:02}.rs"),
+                &format!("fn b{n}() {{}}\n"),
+            );
+        }
+        write_and_stage(dir.path(), &repo, "z.rs", "pub fn later() {}\n");
+        let b = crate::commit::create_commit(&repo, "B".into()).unwrap();
+        let event = kg::HookEvent::PostCheckout;
+        reconcile_to_commit(&repo, &b, event, &config).unwrap();
+        {
+            let e = engine(dir.path(), &config);
+            assert_eq!(e.store().last_commit().unwrap(), Some(a));
+            assert_eq!(e.store().verify().unwrap().files, 65);
+            assert_eq!(pending(e.store()).unwrap().unwrap().remaining, 1);
+        }
+        let mut index = Index::load(&repo).unwrap();
+        for path in (0..64)
+            .map(|n| format!("b{n:02}.rs"))
+            .chain(["z.rs".into()])
+        {
+            index.remove(&path);
+            fs::remove_file(dir.path().join(path)).unwrap();
+        }
+        index.save(&repo).unwrap();
+        write_and_stage(dir.path(), &repo, "main.rs", "fn current() { later(); }\n");
+        let c = crate::commit::create_commit(&repo, "C".into()).unwrap();
+        restore_enabled_config(&repo);
+        reconcile_to_commit(&repo, &c, event, &config).unwrap();
+        reconcile_to_commit(&repo, &c, event, &config).unwrap();
+        let snapshot = {
+            let e = engine(dir.path(), &config);
+            assert!(fresh(&repo, &config, e.store(), Some(&c)).unwrap());
+            assert_eq!(e.store().verify().unwrap().files, 1);
+            graph_snapshot(&e)
+        };
+        let mut e = engine(dir.path(), &config);
+        e.index_repository().unwrap();
+        assert_eq!(snapshot, graph_snapshot(&e));
+        drop(e);
+
+        // The unchanged caller precedes its definition by a whole hook run.
+        reconcile_to_commit(&repo, &b, event, &config).unwrap();
+        reconcile_to_commit(&repo, &b, event, &config).unwrap();
+        let e = engine(dir.path(), &config);
+        assert_eq!(e.store().last_commit().unwrap(), Some(b));
+        assert!(
+            e.query()
+                .callchain("caller", "later", Default::default())
+                .unwrap()
+                .paths
+                .len()
+                > 0
+        );
+    }
+
+    #[test]
+    fn failures_survive_reopen_and_retry_without_repeating_vcs_work() {
+        let (dir, repo, first, target) = create_gap_repo(2);
+        let commit = crate::commit::get_commit(&repo, &target).unwrap();
+        let files = crate::tree::load_tree_files(&repo, &commit.tree).unwrap();
+        let blob = crate::state::worktree::blob_path(&repo, &files["src/new_00.rs"]).unwrap();
+        let bytes = fs::read(&blob).unwrap();
+        fs::remove_file(&blob).unwrap();
+        let mut config = KgConfig::default();
+        on_commit(&repo, &target, &config).unwrap();
+        {
+            let e = engine(dir.path(), &config);
+            assert!(has_symbol(&e, "src/new_01.rs", "fresh_1"));
+            assert_eq!(e.store().last_commit().unwrap(), Some(first));
+            assert!(
+                pending(e.store()).unwrap().unwrap().failures["src/new_00.rs"]
+                    .contains("Missing blob")
+            );
+        }
+        config.required = true;
+        let err = on_commit(&repo, &target, &config).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("VCS operation completed")
+                && text.contains("src/new_00.rs")
+                && text.contains("rusty graph hook"),
+            "{text}"
+        );
+        fs::write(blob, bytes).unwrap();
+        on_commit(&repo, &target, &config).unwrap();
+        let e = engine(dir.path(), &config);
+        assert!(fresh(&repo, &config, e.store(), Some(&target)).unwrap());
+        assert_eq!(
+            crate::repository::get_head_commit(&repo).unwrap(),
+            Some(target)
+        );
     }
 
     #[test]

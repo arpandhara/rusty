@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,6 +9,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct RepoLock {
     lock_path: PathBuf,
+    // Lock the stable directory inode while checking/reclaiming the PID file.
+    #[cfg(unix)]
+    _guard: File,
 }
 
 impl RepoLock {
@@ -33,18 +38,35 @@ impl RepoLock {
     }
 
     fn acquire_inner(rusty_dir: &Path, check_journal: bool) -> Result<Self> {
-        let operations_dir = rusty_dir.join("operations");
-        let active_journal = operations_dir.join("active.json");
-
-        if check_journal && active_journal.exists() {
+        use crate::path_check::safe_join;
+        #[cfg(unix)]
+        let guard = {
+            use std::os::fd::AsRawFd;
+            let guard = File::open(rusty_dir)?;
+            // SAFETY: guard owns this open descriptor until RepoLock is dropped.
+            if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                bail!(
+                    "Repository is locked by another process: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            guard
+        };
+        let active_journal = safe_join(rusty_dir, "operations/active.json")?;
+        if check_journal && safe_join(rusty_dir, super::transaction::ACTIVE)?.try_exists()? {
+            bail!(
+                "Repository recovery required. Run `rusty recover operation` before making changes."
+            );
+        }
+        if check_journal && active_journal.try_exists()? {
             bail!(
                 "Repository recovery required: an interrupted operation was detected in '{}'. \
-                 Run recovery or remove the journal to proceed.",
+                 Run `rusty recover operation` to proceed.",
                 active_journal.display()
             );
         }
 
-        let lock_path = rusty_dir.join("lock");
+        let lock_path = safe_join(rusty_dir, "lock")?;
 
         for attempt in 0..2 {
             match OpenOptions::new()
@@ -59,10 +81,14 @@ impl RepoLock {
                         .unwrap_or_default()
                         .as_secs();
                     let lock_info = format!("pid: {}\ntimestamp: {}\n", pid, now);
-                    let _ = file.write_all(lock_info.as_bytes());
-                    let _ = file.sync_all();
-
-                    return Ok(Self { lock_path });
+                    let lock = Self {
+                        lock_path,
+                        #[cfg(unix)]
+                        _guard: guard,
+                    };
+                    file.write_all(lock_info.as_bytes())?;
+                    file.sync_all()?;
+                    return Ok(lock);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     if attempt == 0 && lock_is_stale(&lock_path) {
@@ -98,6 +124,51 @@ impl RepoLock {
             lock_path.display()
         )
     }
+}
+
+/// Policy is checked after taking the lock, before reading mutable inputs.
+pub enum Mutation {
+    Stage,
+    Commit,
+    Rebase,
+    MergeAbort,
+    Reset,
+    Normal,
+}
+
+pub fn begin(path: &Path, action: Mutation) -> Result<RepoLock> {
+    let lock = RepoLock::acquire(path)?;
+    // A missing HEAD after an interrupted init is not an unborn branch.
+    anyhow::ensure!(
+        crate::path_check::safe_join(path, "HEAD")?.is_file(),
+        "Missing repository HEAD"
+    );
+    let present = |name| {
+        crate::path_check::safe_join(path, name)?
+            .try_exists()
+            .map_err(anyhow::Error::from)
+    };
+    let rebase = present("REBASE_STATE")?;
+    let merge = present("MERGE_HEAD")?;
+    let conflicts = present("MERGE_STATE")?;
+    if rebase && merge {
+        bail!("Inconsistent operation state: both merge and rebase active");
+    }
+    if rebase && !matches!(action, Mutation::Stage | Mutation::Rebase) {
+        bail!("Rebase in progress. Finish or abort it first.");
+    }
+    if !rebase && conflicts && !merge {
+        bail!("Inconsistent operation state: MERGE_STATE without MERGE_HEAD");
+    }
+    if merge
+        && !matches!(
+            action,
+            Mutation::Stage | Mutation::Commit | Mutation::MergeAbort | Mutation::Reset
+        )
+    {
+        bail!("Merge in progress. Commit the merge or abort it first.");
+    }
+    Ok(lock)
 }
 
 impl Drop for RepoLock {

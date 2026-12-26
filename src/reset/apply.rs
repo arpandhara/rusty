@@ -9,7 +9,7 @@ use crate::state::operation::{
 };
 use crate::state::refs::{ensure_commit_object, update_ref_to, write_recovery_record};
 use crate::state::repository::Repository;
-use crate::state::worktree::{PathState, blob_path, inspect_path, list_files_under};
+use crate::state::worktree::{PathState, inspect_path, list_files_under};
 
 /// Execute a validated reset plan.
 ///
@@ -99,7 +99,7 @@ pub fn apply_plan(repo: &Repository, plan: &ResetPlan, command_args: Vec<String>
     {
         return Err(e.context(
             "Reset was applied, but clearing merge state failed. \
-             The next rusty invocation will complete recovery.",
+             Run `rusty recover operation` to complete recovery.",
         ));
     }
 
@@ -109,13 +109,13 @@ pub fn apply_plan(repo: &Repository, plan: &ResetPlan, command_args: Vec<String>
         // work.
         return Err(e.context(
             "Reset was applied, but finalizing the operation ledger failed. \
-             The next rusty invocation will complete recovery.",
+             Run `rusty recover operation` to complete recovery.",
         ));
     }
 
     if plan.destinations.move_ref {
         let target_hash = plan.ref_update.as_ref().map(|u| u.to_commit.as_str());
-        let kg_config = crate::codegraph::config::KgConfig::load(&repo.rusty_dir);
+        let kg_config = crate::codegraph::requested_config(&repo.rusty_dir);
         crate::codegraph::on_reset(&repo.rusty_dir, target_hash, &kg_config)?;
     }
 
@@ -170,7 +170,7 @@ fn fail_with_rollback(
         )),
         Err(recovery_error) => Err(original.context(format!(
             "Reset failed before the commit point and immediate rollback also failed ({}). \
-             The active journal was kept; the next rusty invocation will retry recovery.",
+             The active journal was kept; run `rusty recover operation` to retry recovery.",
             recovery_error
         ))),
     }
@@ -182,6 +182,12 @@ fn fail_with_rollback(
 fn preflight(repo: &Repository, plan: &ResetPlan) -> Result<()> {
     if plan.destinations.move_ref {
         preflight_ref(repo, plan)?;
+    }
+    if let Some(update) = &plan.index_update {
+        for (path, hash) in &update.entries_to_add_or_update {
+            crate::objects::verify(&repo.rusty_dir, "blobs", hash)
+                .with_context(|| format!("Invalid target blob for '{path}'"))?;
+        }
     }
 
     for change in &plan.worktree_changes {
@@ -256,7 +262,7 @@ fn preflight(repo: &Repository, plan: &ResetPlan) -> Result<()> {
         }
 
         if let Some(blob) = &change.new_blob {
-            blob_path(&repo.rusty_dir, blob)
+            crate::objects::verify(&repo.rusty_dir, "blobs", blob)
                 .with_context(|| format!("Target blob for '{}' is not readable", change.path))?;
         }
     }

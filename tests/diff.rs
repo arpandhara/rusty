@@ -151,6 +151,146 @@ fn commit_all_with(repo: &Path, files: &[(&str, &str)], message: &str) {
 }
 
 #[test]
+fn ignored_directories_still_include_tracked_files_and_globs_respect_components() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(root, "out/known.rs", "before\n");
+    commit_all(root, "tracked");
+    write_file(root, ".rustyignore", "out/\n*.secret\n");
+    write_file(root, "out/known.rs", "after\n");
+    write_file(root, "out/hidden.rs", "private\n");
+    write_file(root, "nested/key.secret", "private\n");
+    write_file(root, "outside/file.rs", "public\n");
+    let all = assert_ok(root, &["diff"]);
+    assert!(all.contains("+after") && all.contains("+public"), "{all}");
+    assert!(!all.contains("private"), "{all}");
+    for path in ["out", "out/*.rs", "./out/**"] {
+        let filtered = assert_ok(root, &["diff", "--", path]);
+        assert!(
+            filtered.contains("+after") && !filtered.contains("+public"),
+            "{filtered}"
+        );
+    }
+    assert_err_contains(
+        root,
+        &["diff", "--rename-similarity", "101"],
+        "invalid value",
+    );
+}
+
+#[test]
+fn invalid_utf8_and_late_nul_keep_binary_operations() {
+    let dir = init_repo();
+    let root = dir.path();
+    write_bytes(root, "old", b"old\xff");
+    write_bytes(root, "gone", b"gone\xfe");
+    commit_all(root, "binary");
+    fs::rename(root.join("old"), root.join("renamed")).unwrap();
+    fs::remove_file(root.join("gone")).unwrap();
+    let mut bytes = vec![b'x'; 9000];
+    bytes.push(0);
+    write_bytes(root, "added", &bytes);
+    let output = assert_ok(root, &["diff", "-M", "--json"]);
+    let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let files = value["files"].as_array().unwrap();
+    assert_eq!(files[0]["status"], "Added");
+    assert_eq!(files[1]["status"], "Deleted");
+    assert_eq!(files[2]["status"]["Renamed"]["from"], "old");
+    assert!(
+        files
+            .iter()
+            .all(|f| f["binary"].is_object() && f["hunks"] == serde_json::json!([]))
+    );
+}
+
+#[test]
+fn unified_patches_apply_with_touching_context_zero_ranges_and_missing_lf() {
+    let repo = init_repo();
+    let root = repo.path();
+    let old = "one\r\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nend";
+    let new = "one\r\ninsert\ntwo\nthree\nfour\nfive\nseven\neight\nnine\nend\n";
+    write_file(root, "a", old);
+    write_file(root, "b", "same\n");
+    commit_all(root, "before");
+    for context in ["0", "2", "3", "9"] {
+        write_file(root, "a", new);
+        write_file(root, "b", "same");
+        let patch = assert_ok(root, &["diff", "--context", context, "--color", "never"]);
+        assert_eq!(
+            patch.matches("\\ No newline at end of file").count(),
+            2,
+            "{patch}"
+        );
+        if context == "0" {
+            assert!(patch.contains("@@ -1,0 +2,1 @@"), "{patch}");
+            assert!(patch.contains("@@ -6,1 +6,0 @@"), "{patch}");
+        }
+        write_file(root, "a", old);
+        write_file(root, "b", "same\n");
+        let mut apply = Command::new("git")
+            .current_dir(root)
+            .args(["apply", "--unidiff-zero", "--whitespace=nowarn", "-"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        apply
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(patch.as_bytes())
+            .unwrap();
+        assert!(apply.wait().unwrap().success(), "{patch}");
+        assert_eq!(fs::read(root.join("a")).unwrap(), new.as_bytes());
+        assert_eq!(fs::read(root.join("b")).unwrap(), b"same");
+    }
+}
+
+#[test]
+fn unicode_columns_align_at_grapheme_boundaries() {
+    use unicode_width::UnicodeWidthStr;
+    let dir = init_repo();
+    let root = dir.path();
+    write_file(root, "a", &format!("{}界abc\n", "x".repeat(74)));
+    commit_all(root, "wide");
+    write_file(root, "a", &"e\u{301}👩‍💻".repeat(50));
+    let out = assert_ok(
+        root,
+        &["diff", "--format", "side-by-side", "--color", "never"],
+    );
+    let widths: Vec<_> = out
+        .lines()
+        .filter_map(|l| l.split_once('|'))
+        .map(|(left, _)| left.width())
+        .collect();
+    assert_eq!(widths, vec![84, 84], "{out}");
+    assert!(out.contains('…') && out.contains("\\ No newline"));
+}
+
+#[test]
+fn shared_revisions_accept_non_origin_remotes_and_ancestry() {
+    let dir = init_repo();
+    let root = dir.path();
+    write_file(root, "a", "one\n");
+    commit_all(root, "one");
+    let id = fs::read_dir(root.join(".rusty/objects/commits"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    write_file(root, ".rusty/refs/remotes/team/topic", &id);
+    write_file(root, "a", "two\n");
+    commit_all(root, "two");
+    let expected = assert_ok(root, &["diff", "HEAD^", "HEAD"]);
+    assert!(expected.contains("+two"));
+    for from in ["team/topic", "HEAD~1", &id[..12]] {
+        assert_eq!(assert_ok(root, &["diff", from, "HEAD"]), expected);
+    }
+}
+
+#[test]
 fn json_format_has_stable_schema_version() {
     let repo = init_repo();
     write_file(repo.path(), "src/lib.rs", "fn a() {}\n");
@@ -160,7 +300,7 @@ fn json_format_has_stable_schema_version() {
     for args in [&["diff", "--json"][..], &["diff", "--format", "json"][..]] {
         let out = assert_ok(repo.path(), args);
         let value: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
-        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["schema_version"], 2);
         assert_eq!(value["files"][0]["path"], "src/lib.rs");
         assert_eq!(value["files"][0]["hunks"][0]["lines"][1]["type"], "Add");
         assert_eq!(value["files"][0]["added_lines"], 1);
@@ -237,6 +377,28 @@ fn pathspec_limits_output_to_matching_files() {
     let out = assert_ok(repo.path(), &["diff", "--", "src/a.rs"]);
     assert!(out.contains("src/a.rs"), "{out}");
     assert!(!out.contains("src/b.rs"), "pathspec leaked:\n{out}");
+}
+
+#[test]
+fn exact_rename_checks_the_shared_blob_even_when_mapped() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_bytes(root, "old", &vec![b'x'; 300_000]);
+    commit_all(root, "before");
+    fs::rename(root.join("old"), root.join("new")).unwrap();
+    commit_all(root, "after");
+    let args = ["diff", "-M", "--json", "HEAD~1", "HEAD", "--", "old"];
+    let report: serde_json::Value = serde_json::from_str(&assert_ok(root, &args)).unwrap();
+    let file = &report["files"][0];
+    assert_eq!(file["path"], "new");
+    assert_eq!(file["status"]["Renamed"]["from"], "old");
+    assert_eq!(file["old_hash"], file["new_hash"]);
+    assert_eq!(file["hunks"], serde_json::json!([]));
+    let blob = root
+        .join(".rusty/objects/blobs")
+        .join(file["old_hash"].as_str().unwrap());
+    fs::write(blob, vec![b'y'; 300_000]).unwrap();
+    assert_err_contains(root, &args, "Corrupt blob object");
 }
 
 #[test]

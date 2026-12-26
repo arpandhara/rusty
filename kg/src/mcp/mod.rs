@@ -1,10 +1,8 @@
 //! Embedded, read-only MCP server over newline-delimited JSON-RPC 2.0 on stdio.
 //!
-//! `kg mcp` adapts the Phase 6 [`crate::query::QueryEngine`] into six
-//! task-shaped tools. It never opens a network listener, never reads source
-//! files, and never holds the store open between calls: each `tools/call` stats
-//! `graph.redb`, reuses a cached [`crate::graph::MemoryGraph`] when the file is
-//! unchanged, and otherwise opens it read-only for the duration of the call.
+//! `kg mcp` adapts [`crate::query::QueryEngine`] into seven read-only tools.
+//! A bounded reader handles cancellation while a single worker serves
+//! requests in order, opening the store only for the duration of each call.
 //!
 //! ```no_run
 //! # use std::path::PathBuf;
@@ -29,7 +27,7 @@ use std::path::PathBuf;
 use crate::query::OutputFormat;
 
 pub use protocol::{LEGACY_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSION};
-pub use snapshot::{CachedGraph, Snapshot, SnapshotError};
+pub use snapshot::{CachedGraph, Freshness, Snapshot, SnapshotError};
 pub use tools::{ToolConfig, ToolOutcome};
 
 /// Startup configuration for `kg mcp`.
@@ -80,8 +78,17 @@ impl McpError {
 
 /// Serve one client session on stdin/stdout until EOF.
 pub fn run_stdio(config: McpConfig) -> Result<(), McpError> {
-    let snapshot = Snapshot::new(&config.repo_path, &config.store_dir)
+    run_stdio_with_freshness(config, None)
+}
+
+/// Serve with an optional host-specific committed snapshot check.
+pub fn run_stdio_with_freshness(
+    config: McpConfig,
+    freshness: Option<Freshness>,
+) -> Result<(), McpError> {
+    let mut snapshot = Snapshot::new(&config.repo_path, &config.store_dir)
         .map_err(|error| McpError::Startup(error.to_string()))?;
+    snapshot.freshness = freshness;
     let tool_config = ToolConfig {
         default_format: config.default_format,
         max_nodes: config.max_nodes,
@@ -91,7 +98,7 @@ pub fn run_stdio(config: McpConfig) -> Result<(), McpError> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     server
-        .run(stdin.lock(), stdout.lock())
+        .run(stdin.lock(), stdout)
         .map_err(|error| McpError::Fatal(format!("stdio failure: {error}")))
 }
 

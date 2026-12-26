@@ -17,7 +17,7 @@ pub const LOCK_FILE_NAME: &str = ".lock";
 /// An exclusive advisory lock held for the lifetime of an [`super::Engine`].
 pub(crate) struct StoreLock {
     // Closing the file releases the advisory lock.
-    _file: File,
+    _file: Option<File>,
 }
 
 impl StoreLock {
@@ -36,17 +36,28 @@ impl StoreLock {
         Self::acquire_mode(store_dir, true, true)
     }
 
-    fn acquire_mode(store_dir: &Path, shared: bool, nonblocking: bool) -> Result<Self, EngineError> {
-        std::fs::create_dir_all(store_dir).map_err(|source| EngineError::InspectFile {
-            path: store_dir.display().to_string(),
-            source,
-        })?;
+    fn acquire_mode(
+        store_dir: &Path,
+        shared: bool,
+        nonblocking: bool,
+    ) -> Result<Self, EngineError> {
+        if !shared {
+            std::fs::create_dir_all(store_dir).map_err(|source| EngineError::InspectFile {
+                path: store_dir.display().to_string(),
+                source,
+            })?;
+        }
 
         let path = store_dir.join(LOCK_FILE_NAME);
+        // Legacy stores created directly via GraphStore may not have a
+        // sidecar. The read-only backend still locks the database itself.
+        if shared && !path.try_exists()? {
+            return Ok(Self { _file: None });
+        }
         let file = OpenOptions::new()
             .read(true)
-            .write(true)
-            .create(true)
+            .write(!shared)
+            .create(!shared)
             .truncate(false)
             .open(&path)
             .map_err(|source| EngineError::InspectFile {
@@ -69,7 +80,7 @@ impl StoreLock {
             })?;
         }
 
-        Ok(Self { _file: file })
+        Ok(Self { _file: Some(file) })
     }
 }
 
@@ -88,6 +99,7 @@ mod tests {
     #[test]
     fn shared_readers_coexist_and_exclude_writers() {
         let directory = tempdir().unwrap();
+        drop(StoreLock::acquire(directory.path()).unwrap());
         let first = StoreLock::acquire_shared(directory.path()).unwrap();
         let second = StoreLock::acquire_shared(directory.path()).unwrap();
         assert!(is_busy(StoreLock::acquire(directory.path())));

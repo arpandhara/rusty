@@ -12,8 +12,8 @@
 //! - [`Engine::run_hook`] applies the same operations to structured VCS changes.
 //!
 //! The engine keeps one [`MemoryGraph`] alive for the lifetime of the process
-//! and mirrors it to a [`GraphStore`]. Incremental updates are therefore
-//! bounded by the changed file, not by repository size. Each engine also holds
+//! and mirrors it to a [`GraphStore`]. Updates parse only the changed file
+//! but replay repository-wide resolution facts. Each engine also holds
 //! an advisory lock on its store, so two writers cannot race from stale
 //! snapshots. The default layout is `.kg/graph.redb`; [`EngineConfig`] moves it
 //! without changing call sites.
@@ -21,6 +21,7 @@
 mod config;
 mod enrich;
 mod error;
+mod generation;
 mod indexer;
 mod invalidator;
 pub(crate) mod lock;
@@ -41,13 +42,12 @@ use crate::storage::{GraphStore, META_REPO_NAME};
 
 use self::enrich::ModuleIndex;
 
-pub use config::{
-    DEFAULT_GRAPH_FILE, DEFAULT_REBUILD_CHUNK_SIZE, DEFAULT_STORE_DIR, EngineConfig,
-};
+pub use config::{DEFAULT_GRAPH_FILE, DEFAULT_REBUILD_CHUNK_SIZE, DEFAULT_STORE_DIR, EngineConfig};
 pub use enrich::EnrichmentReport;
 pub use error::EngineError;
 pub use indexer::{
-    DiscoveryOptions, IndexReport, discover_source_files, discover_source_files_with_options,
+    DiscoveryOptions, IndexReport, SKIPPED_DIRECTORIES, discover_source_files,
+    discover_source_files_with_options,
 };
 pub use invalidator::{FileStatus, FileUpdateReport, META_FILE_HASH_PREFIX, file_hash_key};
 pub use vcs_hook::{
@@ -136,9 +136,9 @@ impl Engine {
                 path: repo_root.display().to_string(),
             });
         }
-        if config.graph_file.as_os_str().is_empty() {
+        if config.graph_file.file_name() != Some(config.graph_file.as_os_str()) {
             return Err(EngineError::InvalidConfig {
-                reason: "graph file name must not be empty".to_string(),
+                reason: "graph file name must be one nonempty component".to_string(),
             });
         }
 
@@ -157,32 +157,24 @@ impl Engine {
             lock::StoreLock::acquire(&store_dir)?
         };
         let graph_path = store_dir.join(&config.graph_file);
-        let store = match GraphStore::open(&graph_path) {
+        let opened = if readonly {
+            GraphStore::open_existing(&graph_path)
+        } else {
+            GraphStore::open(&graph_path)
+        };
+        let store = match opened {
             Ok(store) => store,
             Err(
-                crate::storage::StorageError::SchemaTooNew { .. }
+                error @ (crate::storage::StorageError::SchemaTooNew { .. }
                 | crate::storage::StorageError::SchemaTooOld { .. }
-                | crate::storage::StorageError::CorruptMetadata { .. },
+                | crate::storage::StorageError::CorruptMetadata { .. }),
             ) => {
-                if readonly {
-                    return Err(EngineError::StoreIncompatible {
-                        reason: format!(
-                            "knowledge graph store at '{}' needs a rebuild; run `rusty graph index`",
-                            graph_path.display()
-                        ),
-                    });
-                }
-                let backup = rotated_backup_path(&graph_path);
-                let _ = std::fs::copy(&graph_path, &backup);
-                let _ = std::fs::remove_file(&graph_path);
-                tracing::warn!(
-                    path = %graph_path.display(),
-                    backup = %backup.display(),
-                    "rebuilding incompatible knowledge graph store"
-                );
-                let rebuilt = GraphStore::open(&graph_path)?;
-                rebuilt.set_stale(true)?;
-                rebuilt
+                return Err(EngineError::StoreIncompatible {
+                    reason: format!(
+                        "knowledge graph store at '{}' is incompatible: {error}; run `rusty graph rebuild`",
+                        graph_path.display()
+                    ),
+                });
             }
             Err(error) => return Err(error.into()),
         };
@@ -254,13 +246,12 @@ impl Engine {
     /// A read-only engine that has not run a graph-backed operation yet loads
     /// the full graph on first call. Read-only query commands use
     /// [`Engine::query`] and avoid this load.
-    pub fn graph(&self) -> &MemoryGraph {
-        self.graph
-            .get_or_init(|| {
-                self.store
-                    .load_graph()
-                    .expect("failed to load graph from persistent store")
-            })
+    pub fn graph(&self) -> Result<&MemoryGraph, EngineError> {
+        if let Some(graph) = self.graph.get() {
+            return Ok(graph);
+        }
+        let loaded = self.store.load_graph()?;
+        Ok(self.graph.get_or_init(|| loaded))
     }
 
     /// Whether the full in-memory graph has been materialized.
@@ -269,6 +260,7 @@ impl Engine {
     }
 
     fn ensure_graph_loaded(&mut self) -> Result<(), EngineError> {
+        self.store.require_writer()?;
         if self.graph.get().is_none() {
             let graph = self.store.load_graph()?;
             let _ = self.graph.set(graph);
@@ -348,23 +340,44 @@ impl Engine {
             extra_skipped_paths: self.store_dir_relative.iter().cloned().collect::<Vec<_>>(),
             ignore_filenames: self.config.ignore_filenames.clone(),
         };
-        let report = {
-            let graph = self.graph.get_mut().expect("graph was loaded above");
-            indexer::rebuild(
-                graph,
-                &self.store,
-                &self.registry,
-                &self.linker,
-                &self.repo_root,
-                &self.repo_name,
-                &options,
-                self.config.rebuild_chunk_size,
-            )?
-        };
+        let stage = tempfile::tempdir_in(self.store_dir())?;
+        let path = stage.path().join(DEFAULT_GRAPH_FILE);
+        let store = GraphStore::open(&path)?;
+        let mut graph = MemoryGraph::new();
+        let mut report = indexer::rebuild(
+            &mut graph,
+            &store,
+            &self.registry,
+            &self.linker,
+            &self.repo_root,
+            &self.repo_name,
+            &options,
+            self.config.rebuild_chunk_size,
+        )?;
+        let files = store.file_manifest()?;
+        report.files_removed = self
+            .store
+            .file_manifest()?
+            .keys()
+            .filter(|path| !files.contains_key(*path))
+            .count();
+        let verified = store.verify()?;
+        if (verified.nodes, verified.edges, verified.files)
+            != (graph.node_count(), graph.edge_count(), report.files_indexed)
+        {
+            return Err(
+                crate::StorageError::Integrity("incomplete rebuild generation".into()).into(),
+            );
+        }
+        self.store.verify()?;
+        generation::publish(&path, &self.graph_path, true)?;
+        self.store = store;
+        self.graph = OnceLock::from(graph);
         self.scope_index = None;
         self.module_index = Some(ModuleIndex::from_graph(
             self.graph.get().expect("graph was loaded above"),
         ));
+        generation::sync_dir(&self.store_dir())?;
         Ok(report)
     }
 
@@ -493,8 +506,10 @@ impl Engine {
         invalidator::remove_file(
             self.graph.get_mut().expect("graph was loaded above"),
             &self.store,
+            &self.linker,
             scope_index,
             module_index,
+            &self.repo_name,
             &relative,
         )
     }
@@ -984,7 +999,7 @@ mod tests {
         std::fs::write(repo.path().join("main.rs"), "fn main() {}").unwrap();
 
         let engine = Engine::open(repo.path()).unwrap();
-        assert_eq!(engine.graph().node_count(), 0);
+        assert_eq!(engine.graph().unwrap().node_count(), 0);
         assert!(engine.store_path().starts_with(engine.repo_root()));
         assert_eq!(engine.repo_name(), derive_repo_name(engine.repo_root()));
     }
@@ -1023,8 +1038,21 @@ mod tests {
         let report = engine.index_repository().unwrap();
 
         assert_eq!(report.files_indexed, 1);
-        assert_eq!(engine.graph().find_nodes_by_file("runtime.rs").len(), 0);
-        assert!(!engine.graph().find_nodes_by_file("kept.rs").is_empty());
+        assert_eq!(
+            engine
+                .graph()
+                .unwrap()
+                .find_nodes_by_file("runtime.rs")
+                .len(),
+            0
+        );
+        assert!(
+            !engine
+                .graph()
+                .unwrap()
+                .find_nodes_by_file("kept.rs")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1143,14 +1171,13 @@ mod tests {
             .err()
             .expect("newer schema in readonly mode must fail");
         assert!(matches!(err, EngineError::StoreIncompatible { .. }));
-        assert!(err.to_string().contains("rusty graph index"));
-
-        // Write mode rebuilds and rotates backup if .bak already exists.
-        let bak = graph_path.with_extension("redb.bak");
-        std::fs::write(&bak, b"previous").unwrap();
-        let rebuilt = Engine::open(repo.path()).unwrap();
-        assert!(rebuilt.store().is_stale().unwrap());
-        assert!(graph_path.with_extension("redb.bak.1").is_file());
+        assert!(err.to_string().contains("rusty graph rebuild"));
+        assert!(matches!(
+            Engine::open(repo.path()),
+            Err(EngineError::StoreIncompatible { .. })
+        ));
+        assert!(graph_path.is_file());
+        assert!(!graph_path.with_extension("redb.bak").exists());
     }
 
     #[test]
@@ -1216,7 +1243,7 @@ mod tests {
         assert_eq!(overview.files, 1);
         assert!(!readonly.graph_loaded());
 
-        let graph = readonly.graph();
+        let graph = readonly.graph().unwrap();
         assert!(readonly.graph_loaded());
         assert_eq!(graph.stats().total_nodes, stats.total_nodes);
         assert_eq!(graph.stats().total_edges, stats.total_edges);

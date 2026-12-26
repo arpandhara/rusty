@@ -1,6 +1,5 @@
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 
@@ -258,8 +257,7 @@ fn print_commit_changes(repo_path: &Path, entry: &LogEntry) -> Result<()> {
 }
 
 fn read_blob_text(repo_path: &Path, hash: &str) -> Option<String> {
-    let blob_path = repo_path.join("objects").join("blobs").join(hash);
-    let bytes = fs::read(blob_path).ok()?;
+    let bytes = crate::state::worktree::read_blob(repo_path, hash).ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -395,18 +393,7 @@ pub fn collect_matching_commits(
             continue;
         }
 
-        let commit_path = repo_path
-            .join("objects")
-            .join("commits")
-            .join(&current_hash);
-
-        if !commit_path.exists() {
-            eprintln!("Warning: commit object not found: {}", current_hash);
-            continue;
-        }
-
-        let data = fs::read(&commit_path)?;
-        let commit: Commit = serde_json::from_slice(&data)?;
+        let commit = get_commit(repo_path, &current_hash)?;
 
         let matches = match &needle {
             Some(q) => commit.message.to_lowercase().contains(q),
@@ -434,18 +421,24 @@ pub fn collect_matching_commits(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
 
-    fn write_commit(repo_path: &Path, hash: &str, message: &str, parents: Vec<&str>) {
-        let commits_dir = repo_path.join("objects").join("commits");
-        fs::create_dir_all(&commits_dir).unwrap();
-        let commit = Commit {
-            tree: "deadbeef".to_string(),
-            message: message.to_string(),
-            parents: parents.into_iter().map(String::from).collect(),
-        };
-        let data = serde_json::to_vec(&commit).unwrap();
-        fs::write(commits_dir.join(hash), data).unwrap();
+    fn store(repo: &Path, kind: &str, value: &impl serde::Serialize) -> String {
+        crate::objects::publish(repo, kind, &serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
+    fn history(repo: &Path, messages: &[&str]) -> Vec<String> {
+        let mut ids = Vec::new();
+        for message in messages {
+            let commit = Commit {
+                tree: "a".repeat(64),
+                message: message.to_string(),
+                parents: ids.last().cloned().into_iter().collect(),
+            };
+            ids.push(store(repo, "commits", &commit));
+        }
+        ids
     }
 
     #[test]
@@ -453,20 +446,19 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let repo_path = tmp.path();
 
-        write_commit(repo_path, "c1", "first", vec![]);
-        write_commit(repo_path, "c2", "second", vec!["c1"]);
-        write_commit(repo_path, "c3", "third", vec!["c2"]);
-        write_commit(repo_path, "c4", "fourth", vec!["c3"]);
-        write_commit(repo_path, "c5", "fifth", vec!["c4"]);
-        write_commit(repo_path, "c6", "sixth", vec!["c5"]);
+        let ids = history(
+            repo_path,
+            &["first", "second", "third", "fourth", "fifth", "sixth"],
+        );
 
         let (entries, has_more) =
-            collect_matching_commits(repo_path, "c6", None, Some(DEFAULT_MAX_LOG_COMMITS)).unwrap();
+            collect_matching_commits(repo_path, &ids[5], None, Some(DEFAULT_MAX_LOG_COMMITS))
+                .unwrap();
 
         assert!(has_more);
         assert_eq!(entries.len(), 5);
-        assert_eq!(entries[0].hash, "c6");
-        assert_eq!(entries[4].hash, "c2");
+        assert_eq!(entries[0].hash, ids[5]);
+        assert_eq!(entries[4].hash, ids[1]);
     }
 
     #[test]
@@ -474,20 +466,25 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let repo_path = tmp.path();
 
-        write_commit(repo_path, "c1", "Initial commit", vec![]);
-        write_commit(repo_path, "c2", "Add Login Flow", vec!["c1"]);
-        write_commit(repo_path, "c3", "Fix typo in README", vec!["c2"]);
-        write_commit(repo_path, "c4", "Refactor login validation", vec!["c3"]);
-        write_commit(repo_path, "c5", "Bump version", vec!["c4"]);
-        write_commit(repo_path, "c6", "Update docs", vec!["c5"]);
+        let ids = history(
+            repo_path,
+            &[
+                "Initial commit",
+                "Add Login Flow",
+                "Fix typo in README",
+                "Refactor login validation",
+                "Bump version",
+                "Update docs",
+            ],
+        );
 
         let (entries, has_more) =
-            collect_matching_commits(repo_path, "c6", Some("login"), None).unwrap();
+            collect_matching_commits(repo_path, &ids[5], Some("login"), None).unwrap();
 
         assert!(!has_more);
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].hash, "c4");
-        assert_eq!(entries[1].hash, "c2");
+        assert_eq!(entries[0].hash, ids[3]);
+        assert_eq!(entries[1].hash, ids[1]);
     }
 
     #[test]
@@ -495,10 +492,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let repo_path = tmp.path();
 
-        write_commit(repo_path, "c1", "Initial commit", vec![]);
+        let ids = history(repo_path, &["Initial commit"]);
 
         let (entries, has_more) =
-            collect_matching_commits(repo_path, "c1", Some("nonexistent"), None).unwrap();
+            collect_matching_commits(repo_path, &ids[0], Some("nonexistent"), None).unwrap();
 
         assert!(!has_more);
         assert!(entries.is_empty());
@@ -552,33 +549,15 @@ mod tests {
             ],
         };
 
-        fs::write(
-            repo_path.join("objects").join("trees").join("t1"),
-            serde_json::to_vec(&tree1).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            repo_path.join("objects").join("trees").join("t2"),
-            serde_json::to_vec(&tree2).unwrap(),
-        )
-        .unwrap();
-
-        let c1_hash = "c".repeat(64);
         let c1 = Commit {
-            tree: "t1".to_string(),
+            tree: store(repo_path, "trees", &tree1),
             message: "first".to_string(),
             parents: vec![],
         };
-        fs::write(
-            repo_path.join("objects").join("commits").join(&c1_hash),
-            serde_json::to_vec(&c1).unwrap(),
-        )
-        .unwrap();
-
         let c2 = Commit {
-            tree: "t2".to_string(),
+            tree: store(repo_path, "trees", &tree2),
             message: "second".to_string(),
-            parents: vec![c1_hash],
+            parents: vec![store(repo_path, "commits", &c1)],
         };
 
         let changes = get_commit_changes(repo_path, &c2).unwrap();
@@ -607,18 +586,8 @@ mod tests {
         fs::create_dir_all(repo_path.join("objects").join("commits")).unwrap();
         fs::create_dir_all(repo_path.join("objects").join("blobs")).unwrap();
 
-        let b1 = "b".repeat(64);
-        let b2 = "d".repeat(64);
-        fs::write(
-            repo_path.join("objects").join("blobs").join(&b1),
-            "line1\nold1\nold2\n",
-        )
-        .unwrap();
-        fs::write(
-            repo_path.join("objects").join("blobs").join(&b2),
-            "line1\nnew1\n",
-        )
-        .unwrap();
+        let b1 = crate::objects::publish(repo_path, "blobs", b"line1\nold1\nold2\n").unwrap();
+        let b2 = crate::objects::publish(repo_path, "blobs", b"line1\nnew1\n").unwrap();
 
         let tree1 = Tree {
             entries: vec![TreeEntry {
@@ -635,33 +604,15 @@ mod tests {
             }],
         };
 
-        fs::write(
-            repo_path.join("objects").join("trees").join("t1"),
-            serde_json::to_vec(&tree1).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            repo_path.join("objects").join("trees").join("t2"),
-            serde_json::to_vec(&tree2).unwrap(),
-        )
-        .unwrap();
-
-        let c1_hash = "c".repeat(64);
         let c1 = Commit {
-            tree: "t1".to_string(),
+            tree: store(repo_path, "trees", &tree1),
             message: "first".to_string(),
             parents: vec![],
         };
-        fs::write(
-            repo_path.join("objects").join("commits").join(&c1_hash),
-            serde_json::to_vec(&c1).unwrap(),
-        )
-        .unwrap();
-
         let c2 = Commit {
-            tree: "t2".to_string(),
+            tree: store(repo_path, "trees", &tree2),
             message: "second".to_string(),
-            parents: vec![c1_hash],
+            parents: vec![store(repo_path, "commits", &c1)],
         };
 
         let (added, deleted) = get_commit_line_stats(repo_path, &c2).unwrap();

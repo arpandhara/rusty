@@ -62,12 +62,15 @@ impl RecoverPreview {
 }
 
 pub fn run_recover_reset(repo: &Repository, options: &RecoverOptions) -> Result<()> {
-    if let Some(outcome) = recover_if_needed(repo)? {
+    let preview_only = options.dry_run || options.json;
+    if !preview_only && let Some(outcome) = recover_if_needed(repo)? {
         eprintln!("Recovery: {}.", outcome);
     }
 
-    let _lock = repo.lock()?;
-    cleanup_orphan_operation_dirs(repo, None)?;
+    let _lock = crate::state::lock::begin(&repo.rusty_dir, crate::state::lock::Mutation::Normal)?;
+    if !preview_only {
+        cleanup_orphan_operation_dirs(repo, None)?;
+    }
 
     let record = read_recovery_record(repo)?.context(
         "No completed ref-moving reset was found. \
@@ -154,7 +157,7 @@ pub fn run_recover_reset(repo: &Repository, options: &RecoverOptions) -> Result<
     restore_recovery_record(repo, &record).context("Failed to restore ref")?;
     append_recovery_ledger(repo, &record)?;
 
-    let kg_config = crate::codegraph::config::KgConfig::load(&repo.rusty_dir);
+    let kg_config = crate::codegraph::requested_config(&repo.rusty_dir);
     crate::codegraph::on_reset(&repo.rusty_dir, record.from_commit.as_deref(), &kg_config)?;
 
     println!(

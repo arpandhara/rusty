@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::index::Index;
 use crate::path_check::safe_join;
-use crate::reset::plan::{ChangeKind, IndexUpdatePlan, ResetDestinations, ResetPlan};
+use crate::reset::plan::{ChangeKind, ResetDestinations, ResetPlan};
 use crate::state::index::{
     checksum_bytes, fsync_dir_best_effort, parse_index_bytes, read_index_bytes, save_index_atomic,
     write_bytes_atomic,
@@ -18,9 +18,11 @@ use crate::state::refs::{
 };
 use crate::state::repository::Repository;
 use crate::state::worktree::{
-    PathState, inspect_path, list_files_under, remove_stale_temp_file, remove_worktree_path,
-    restore_empty_directory, restore_file, write_blob_to_worktree,
+    PathState, inspect_path, list_files_under, remove_worktree_path, restore_empty_directory,
+    restore_file, write_blob_to_worktree,
 };
+
+mod preflight;
 
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
@@ -137,6 +139,7 @@ pub fn active_journal_path(repo: &Repository) -> PathBuf {
     operations_dir(repo).join("active.json")
 }
 
+#[cfg(test)]
 pub fn ledger_path(repo: &Repository) -> PathBuf {
     repo.rusty_dir.join("ledger").join("operations.jsonl")
 }
@@ -158,7 +161,7 @@ pub fn validate_operation_id(operation_id: &str) -> Result<()> {
 
 pub fn operation_dir(repo: &Repository, operation_id: &str) -> Result<PathBuf> {
     validate_operation_id(operation_id)?;
-    Ok(operations_dir(repo).join(operation_id))
+    safe_join(&repo.rusty_dir, &format!("operations/{operation_id}"))
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -171,7 +174,7 @@ pub fn now_unix_ms() -> u64 {
 /// Persist the journal atomically and durably. The journal is the recovery
 /// contract: it must be on disk before any user file or the index is touched.
 pub fn write_journal(repo: &Repository, journal: &OperationJournal) -> Result<()> {
-    let ops_dir = operations_dir(repo);
+    let ops_dir = safe_join(&repo.rusty_dir, "operations")?;
     fs::create_dir_all(&ops_dir)
         .with_context(|| format!("Failed to create '{}'", ops_dir.display()))?;
     fsync_dir_best_effort(&ops_dir);
@@ -183,7 +186,7 @@ pub fn write_journal(repo: &Repository, journal: &OperationJournal) -> Result<()
 }
 
 pub fn load_active_journal(repo: &Repository) -> Result<Option<OperationJournal>> {
-    let path = active_journal_path(repo);
+    let path = safe_join(&repo.rusty_dir, "operations/active.json")?;
     let data = match fs::read(&path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -211,9 +214,7 @@ pub fn load_active_journal(repo: &Repository) -> Result<Option<OperationJournal>
 }
 
 fn verify_checksum(data: &[u8], expected: Option<&str>, label: &str) -> Result<()> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
+    let expected = expected.with_context(|| format!("Missing checksum for {label}"))?;
     let actual = checksum_bytes(Some(data)).unwrap_or_default();
     if actual != expected {
         bail!(
@@ -364,7 +365,7 @@ pub fn restore_index(repo: &Repository, op_dir: &Path, backup: &IndexBackup) -> 
 
 /// Back up the previous last-reset recovery pointer, if any.
 pub fn backup_recovery_record(repo: &Repository, op_dir: &Path) -> Result<RecoveryBackup> {
-    let path = recovery_record_path(repo);
+    let path = recovery_record_path(repo)?;
 
     match fs::read(&path) {
         Ok(data) => {
@@ -389,7 +390,7 @@ pub fn restore_recovery_backup(
     op_dir: &Path,
     backup: &RecoveryBackup,
 ) -> Result<()> {
-    let path = recovery_record_path(repo);
+    let path = recovery_record_path(repo)?;
 
     if backup.existed {
         let rel = backup
@@ -481,12 +482,6 @@ pub fn restore_original(repo: &Repository, op_dir: &Path, entry: &BackupEntry) -
     }
 }
 
-fn remove_stale_temps(repo: &Repository, journal: &OperationJournal) {
-    for change in &journal.plan.worktree_changes {
-        let _ = remove_stale_temp_file(&repo.root, &change.path, &journal.operation_id);
-    }
-}
-
 /// Apply the worktree portion of a plan. Deletions run first so a file can be
 /// replaced by a directory tree and vice versa.
 pub fn apply_plan_worktree(repo: &Repository, journal: &OperationJournal) -> Result<()> {
@@ -505,6 +500,15 @@ pub fn apply_plan_worktree(repo: &Repository, journal: &OperationJournal) -> Res
     });
 
     for change in deletions {
+        // A committed file -> directory transition may already be complete.
+        if journal.phase == OperationPhase::Committed
+            && matches!(
+                inspect_path(&repo.root, &change.path)?,
+                PathState::Absent | PathState::NonEmptyDirectory
+            )
+        {
+            continue;
+        }
         remove_worktree_path(&repo.root, &change.path)?;
         crate::state::worktree::prune_empty_parents(&repo.root, &change.path);
     }
@@ -560,21 +564,10 @@ pub fn build_planned_index(op_dir: &Path, journal: &OperationJournal) -> Result<
         Index::new()
     };
 
-    let mut index = base;
-    if let Some(IndexUpdatePlan {
-        entries_to_add_or_update,
-        entries_to_remove,
-    }) = &journal.plan.index_update
-    {
-        for (path, blob_hash) in entries_to_add_or_update {
-            index.add(path.clone(), blob_hash.clone());
-        }
-        for path in entries_to_remove {
-            index.remove(path);
-        }
+    match &journal.plan.index_update {
+        Some(update) => update.apply_to(base),
+        None => Ok(base),
     }
-
-    Ok(index)
 }
 
 /// Clear the active journal and operation directory after the ledger record
@@ -637,59 +630,10 @@ fn path_depth(path: &str) -> usize {
     path.matches('/').count()
 }
 
-/// Remove whatever currently occupies `rel_path`, without ever deleting a
-/// non-empty directory. Rollback clears all affected paths deepest-first and
-/// only then restores backups parents-first; this makes file <-> directory
-/// transitions reversible in both directions.
-fn clear_current_path(repo: &Repository, rel_path: &str) -> Result<()> {
-    let path = safe_join(&repo.root, rel_path)?;
-
-    match fs::symlink_metadata(&path) {
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(())
-        }
-        Err(e) => Err(e).with_context(|| format!("Failed to inspect '{}'", path.display())),
-        Ok(meta) if meta.file_type().is_symlink() => {
-            bail!("Cannot roll back through symlink '{}'", path.display())
-        }
-        Ok(meta) if meta.is_file() => {
-            crate::state::index::make_writable_best_effort(&path);
-            fs::remove_file(&path)
-                .with_context(|| format!("Failed to remove '{}'", path.display()))?;
-            crate::state::worktree::prune_empty_parents(&repo.root, rel_path);
-            Ok(())
-        }
-        Ok(meta) if meta.is_dir() => {
-            match fs::remove_dir(&path) {
-                Ok(()) => {}
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!(
-                            "Cannot roll back '{}': the directory is not empty and may contain \
-                             untracked files",
-                            path.display()
-                        )
-                    });
-                }
-            }
-            crate::state::worktree::prune_empty_parents(&repo.root, rel_path);
-            Ok(())
-        }
-        Ok(_) => bail!("Cannot roll back special file '{}'", path.display()),
-    }
-}
-
 fn rollback(repo: &Repository, op_dir: &Path, journal: &OperationJournal) -> Result<()> {
-    remove_stale_temps(repo, journal);
-
-    // Phase 1: clear current state deepest-first so a parent file can be
-    // restored after its created descendants have been removed, and a parent
-    // directory can be restored after its file descendants have been removed.
+    preflight::validate(repo, op_dir, journal, false)?;
+    // Remove only operation-created paths. Restore modified files by atomic
+    // replacement, without creating a crash window with neither version.
     let mut entries: Vec<&BackupEntry> = journal.backups.iter().collect();
     entries.sort_by(|a, b| {
         path_depth(&b.path)
@@ -697,17 +641,20 @@ fn rollback(repo: &Repository, op_dir: &Path, journal: &OperationJournal) -> Res
             .then_with(|| b.path.cmp(&a.path))
     });
     for entry in &entries {
-        clear_current_path(repo, &entry.path)?;
+        if entry.kind == OriginalKind::Absent {
+            restore_original(repo, op_dir, entry)?;
+        }
     }
 
     // Phase 2: restore originals parents-first so child paths have a parent
     // directory to land in.
-    entries.sort_by(|a, b| {
-        path_depth(&a.path)
-            .cmp(&path_depth(&b.path))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    for entry in &entries {
+    for entry in entries.iter().rev() {
+        if entry.kind == OriginalKind::Absent
+            || (entry.kind == OriginalKind::EmptyDirectory
+                && safe_join(&repo.root, &entry.path)?.is_dir())
+        {
+            continue;
+        }
         restore_original(repo, op_dir, entry)?;
     }
 
@@ -728,6 +675,7 @@ fn rollback(repo: &Repository, op_dir: &Path, journal: &OperationJournal) -> Res
 }
 
 fn roll_forward(repo: &Repository, op_dir: &Path, journal: &OperationJournal) -> Result<()> {
+    preflight::validate(repo, op_dir, journal, true)?;
     apply_plan_worktree(repo, journal)?;
 
     if journal.plan.destinations.index {
@@ -842,7 +790,7 @@ pub fn ledger_record_from_journal(
 }
 
 fn ledger_records(repo: &Repository) -> Result<Vec<serde_json::Value>> {
-    let path = ledger_path(repo);
+    let path = safe_join(&repo.rusty_dir, "ledger/operations.jsonl")?;
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -894,7 +842,7 @@ pub fn append_ledger(repo: &Repository, record: &LedgerRecord) -> Result<()> {
         return Ok(());
     }
 
-    let path = ledger_path(repo);
+    let path = safe_join(&repo.rusty_dir, "ledger/operations.jsonl")?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create '{}'", parent.display()))?;
@@ -946,11 +894,14 @@ fn file_ends_with_newline(path: &Path) -> Result<bool> {
 /// Complete or undo an interrupted operation. Returns `None` when there is
 /// nothing to recover.
 pub fn recover_if_needed(repo: &Repository) -> Result<Option<RecoveryOutcome>> {
-    if !active_journal_path(repo).exists() {
+    if !safe_join(&repo.rusty_dir, "operations/active.json")?.try_exists()? {
         return Ok(None);
     }
 
     let _lock = repo.lock_for_recovery()?;
+    if safe_join(&repo.rusty_dir, super::transaction::ACTIVE)?.try_exists()? {
+        bail!("Conflicting active journals; refusing automatic recovery");
+    }
 
     // Another process may have recovered while we waited for the lock.
     let Some(journal) = load_active_journal(repo)? else {
@@ -975,11 +926,11 @@ pub fn recover_if_needed(repo: &Repository) -> Result<Option<RecoveryOutcome>> {
 /// Remove operation directories that have no active journal. Must be called
 /// while holding the repository lock.
 pub fn cleanup_orphan_operation_dirs(repo: &Repository, keep: Option<&str>) -> Result<()> {
-    if active_journal_path(repo).exists() {
+    if safe_join(&repo.rusty_dir, "operations/active.json")?.try_exists()? {
         return Ok(());
     }
 
-    let ops_dir = operations_dir(repo);
+    let ops_dir = safe_join(&repo.rusty_dir, "operations")?;
     let entries = match fs::read_dir(&ops_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1198,6 +1149,23 @@ mod tests {
     }
 
     #[test]
+    fn fsck_retains_staged_blob_from_interrupted_reset() {
+        let f = fixture();
+        let path = &f.repo.rusty_dir;
+        let staged = write_blob(path, b"only in index backup");
+        let mut index = Index::new();
+        index.add("file.txt".into(), staged.clone());
+        index.save(path).unwrap();
+        let journal = prepare_journal(&f.repo, &plan_for(&f, true, false), vec![]).unwrap();
+        write_journal(&f.repo, &journal).unwrap();
+        Index::new().save(path).unwrap();
+        let report = crate::fsck::run_fsck(path, &Default::default()).unwrap();
+        assert!(report.is_clean, "{:?}", report.problems);
+        assert_eq!(report.stats.unreachable_objects_count, 0);
+        assert!(active_journal_path(&f.repo).exists());
+    }
+
+    #[test]
     fn journal_round_trip() {
         let fixture = fixture();
         let plan = plan_for(&fixture, true, true);
@@ -1211,6 +1179,82 @@ mod tests {
         assert_eq!(loaded.backups[0].kind, OriginalKind::File);
 
         fs::remove_file(active_journal_path(&fixture.repo)).unwrap();
+    }
+
+    #[test]
+    fn recovery_preserves_intervening_edits_in_both_directions() {
+        for phase in [OperationPhase::Prepared, OperationPhase::Committed] {
+            let f = fixture();
+            let repo = &f.repo;
+            let plan = plan_for(&f, true, true);
+            let mut journal = prepare_journal(repo, &plan, vec![]).unwrap();
+            journal.phase = phase;
+            write_journal(repo, &journal).unwrap();
+            let index = read_index_bytes(&repo.rusty_dir).unwrap();
+            let edit = b"my later edits";
+            fs::write(repo.root.join("file.txt"), edit).unwrap();
+            let err = recover_if_needed(repo).unwrap_err();
+            assert!(err.to_string().contains("changed since reset"), "{err}");
+            let copy = repo
+                .rusty_dir
+                .join("recovery/op-test-1")
+                .join(crate::objects::hash_bytes(edit))
+                .join("file.txt");
+            assert_eq!(fs::read(copy).unwrap(), edit);
+            assert_eq!(fs::read(repo.root.join("file.txt")).unwrap(), edit);
+            assert_eq!(read_index_bytes(&repo.rusty_dir).unwrap(), index);
+            assert!(active_journal_path(repo).is_file());
+            assert!(!ledger_path(repo).exists());
+        }
+    }
+
+    #[test]
+    fn bad_second_backup_blocks_all_restoration() {
+        let f = fixture();
+        let repo = &f.repo;
+        let mut plan = plan_for(&f, true, true);
+        let mut second = plan.worktree_changes[0].clone();
+        second.path = "second".into();
+        plan.worktree_changes.push(second);
+        fs::write(repo.root.join("second"), b"old").unwrap();
+        let journal = prepare_journal(repo, &plan, vec![]).unwrap();
+        write_journal(repo, &journal).unwrap();
+        apply_plan_worktree(repo, &journal).unwrap();
+        let dir = operation_dir(repo, &journal.operation_id).unwrap();
+        fs::write(dir.join("backups/files/second"), b"bad").unwrap();
+        let err = recover_if_needed(repo).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        for name in ["file.txt", "second"] {
+            assert_eq!(fs::read(repo.root.join(name)).unwrap(), b"new");
+        }
+        assert!(active_journal_path(repo).is_file());
+    }
+
+    #[test]
+    fn rejects_misdirected_backups_and_newer_index_before_rollback() {
+        let f = fixture();
+        let repo = &f.repo;
+        let plan = plan_for(&f, true, true);
+        let mut journal = prepare_journal(repo, &plan, vec![]).unwrap();
+        apply_plan_worktree(repo, &journal).unwrap();
+        let original = journal.backups[0].clone();
+        journal.backups[0].backup_path = Some("../other".into());
+        write_journal(repo, &journal).unwrap();
+        assert!(recover_if_needed(repo).is_err());
+        assert_eq!(fs::read(repo.root.join("file.txt")).unwrap(), b"new");
+        journal.backups[0] = original;
+        write_journal(repo, &journal).unwrap();
+        let mut idx = Index::load(&repo.rusty_dir).unwrap();
+        idx.add("additional".into(), f.new_blob.clone());
+        idx.save(&repo.rusty_dir).unwrap();
+        assert!(
+            recover_if_needed(repo)
+                .unwrap_err()
+                .to_string()
+                .contains("Index changed")
+        );
+        assert!(Index::load(&repo.rusty_dir).unwrap().contains("additional"));
+        assert_eq!(fs::read(repo.root.join("file.txt")).unwrap(), b"new");
     }
 
     #[test]

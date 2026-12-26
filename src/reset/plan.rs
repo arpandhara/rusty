@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::index::Index;
 use crate::merge;
-use crate::path_check::{validate_object_hash, validate_rel_path};
+use crate::path_check::{validate_object_hash, validate_worktree_path};
 use crate::state::refs::validate_branch_ref;
 use crate::state::repository::Repository;
 use crate::state::revision::resolve_revision;
@@ -56,6 +56,20 @@ pub struct WorktreeChange {
 pub struct IndexUpdatePlan {
     pub entries_to_add_or_update: Vec<(String, String)>,
     pub entries_to_remove: Vec<String>,
+}
+
+impl IndexUpdatePlan {
+    pub fn apply_to(&self, mut index: Index) -> Result<Index> {
+        for (path, blob_hash) in &self.entries_to_add_or_update {
+            index.add(path.clone(), blob_hash.clone());
+        }
+        for path in &self.entries_to_remove {
+            index.remove(path);
+        }
+        // A filtered update can combine two valid snapshots into an invalid one.
+        index.validate()?;
+        Ok(index)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,14 +261,8 @@ pub fn normalize_filter_paths(paths: &[String]) -> Result<Vec<String>> {
         }
 
         let path = parts.join("/");
-        validate_rel_path(&path).with_context(|| format!("Invalid path argument '{}'", raw))?;
-
-        if is_metadata_path(&path) {
-            bail!(
-                "Path '{}' cannot target repository metadata (.rusty or .git)",
-                raw
-            );
-        }
+        validate_worktree_path(&path)
+            .with_context(|| format!("Invalid path argument '{}'", raw))?;
 
         if seen.insert(path.clone()) {
             normalized.push(path);
@@ -264,26 +272,19 @@ pub fn normalize_filter_paths(paths: &[String]) -> Result<Vec<String>> {
     Ok(normalized)
 }
 
-fn is_metadata_path(path: &str) -> bool {
-    path.split('/')
-        .any(|component| component == ".rusty" || component == ".git")
-}
-
 /// True when every file beneath `dir_path` is tracked, selected, and absent
 /// from the target tree. In that case a file/directory transition is safe:
 /// the child deletions run first and the emptied directory is pruned.
 fn directory_contents_all_deleted(
     repo_root: &std::path::Path,
     dir_path: &str,
-    valid_index_entries: &BTreeMap<String, String>,
+    index: &Index,
     target_files: &BTreeMap<String, String>,
     selected: &dyn Fn(&str) -> Option<usize>,
 ) -> bool {
     match list_files_under(repo_root, dir_path) {
         Ok(files) => files.iter().all(|path| {
-            valid_index_entries.contains_key(path)
-                && selected(path).is_some()
-                && !target_files.contains_key(path)
+            index.contains(path) && selected(path).is_some() && !target_files.contains_key(path)
         }),
         Err(_) => false,
     }
@@ -379,84 +380,15 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
         }
     }
 
-    // ── Validate target tree ───────────────────────────────────────────
-    let mut target_files = BTreeMap::new();
-    for (path, blob_hash) in target.files {
-        if is_metadata_path(&path) {
-            conflicts.push(SafetyConflict {
-                path: Some(path),
-                message: "Target tree contains repository metadata (.rusty or .git)".to_string(),
-                fatal: true,
-            });
-            continue;
-        }
-        if let Err(e) = validate_rel_path(&path) {
-            conflicts.push(SafetyConflict {
-                path: Some(path),
-                message: format!("Unsafe target path: {}", e),
-                fatal: true,
-            });
-            continue;
-        }
-        if let Err(e) = validate_object_hash(&blob_hash) {
-            conflicts.push(SafetyConflict {
-                path: Some(path),
-                message: format!("Target tree contains an invalid object hash: {}", e),
-                fatal: true,
-            });
-            continue;
-        }
-        target_files.insert(path, blob_hash);
-    }
-
-    // A target tree cannot contain both `a` (file) and `a/b` (path beneath it).
-    for path in target_files.keys() {
-        let components: Vec<&str> = path.split('/').collect();
-        for end in 1..components.len() {
-            let ancestor = components[..end].join("/");
-            if target_files.contains_key(&ancestor) {
-                conflicts.push(SafetyConflict {
-                    path: Some(path.clone()),
-                    message: format!(
-                        "Target tree contains both file '{}' and a path beneath it",
-                        ancestor
-                    ),
-                    fatal: true,
-                });
-            }
-        }
-    }
-
-    // ── Validate current index ─────────────────────────────────────────
+    // Both readers validate paths, hashes and file/directory collisions.
+    let target_files = target.files;
     let current_index = Index::load(&repo.rusty_dir)?;
-    let mut valid_index_entries: BTreeMap<String, String> = BTreeMap::new();
-    for (path, entry) in &current_index.entries {
-        if is_metadata_path(path) {
-            conflicts.push(SafetyConflict {
-                path: Some(path.clone()),
-                message: "Index contains repository metadata (.rusty or .git)".to_string(),
-                fatal: true,
-            });
-            continue;
-        }
-        if let Err(e) = validate_rel_path(path) {
-            conflicts.push(SafetyConflict {
-                path: Some(path.clone()),
-                message: format!("Unsafe index path: {}", e),
-                fatal: true,
-            });
-            continue;
-        }
-        if let Err(e) = validate_object_hash(&entry.blob_hash) {
-            conflicts.push(SafetyConflict {
-                path: Some(path.clone()),
-                message: format!("Index contains an invalid object hash: {}", e),
-                fatal: true,
-            });
-            continue;
-        }
-        valid_index_entries.insert(path.clone(), entry.blob_hash.clone());
-    }
+    let indexed_hash = |path: &str| {
+        current_index
+            .entries
+            .get(path)
+            .map(|entry| &entry.blob_hash)
+    };
 
     let selected = |path: &str| -> Option<usize> {
         if filters.is_empty() {
@@ -469,7 +401,7 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
 
     // Mark every filter that names at least one target or index path.
     if !filters.is_empty() {
-        for path in target_files.keys().chain(valid_index_entries.keys()) {
+        for path in target_files.keys().chain(current_index.entries.keys()) {
             if let Some(index) = selected(path) {
                 matched_filters[index] = true;
             }
@@ -522,15 +454,12 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
             if selected(path).is_none() {
                 continue;
             }
-            match valid_index_entries.get(path) {
+            match indexed_hash(path) {
                 Some(current_hash) if current_hash == blob_hash => {}
                 _ => entries_to_add_or_update.push((path.clone(), blob_hash.clone())),
             }
         }
 
-        // Removal iterates the raw index so malformed or metadata entries are
-        // dropped rather than silently preserved. Removing a key from the
-        // index never touches the worktree.
         for path in current_index.entries.keys() {
             if selected(path).is_none() {
                 continue;
@@ -540,10 +469,20 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
             }
         }
 
-        Some(IndexUpdatePlan {
+        let update = IndexUpdatePlan {
             entries_to_add_or_update,
             entries_to_remove,
-        })
+        };
+        if !filters.is_empty()
+            && let Err(error) = update.apply_to(current_index.clone())
+        {
+            conflicts.push(SafetyConflict {
+                path: None,
+                message: error.to_string(),
+                fatal: true,
+            });
+        }
+        Some(update)
     } else {
         None
     };
@@ -558,7 +497,7 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
                 affected_paths.insert(path.clone());
             }
         }
-        for path in valid_index_entries.keys() {
+        for path in current_index.entries.keys() {
             if selected(path).is_some() {
                 affected_paths.insert(path.clone());
             }
@@ -566,22 +505,14 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
 
         // Paths that this plan will delete. They may legitimately be
         // directories' old file form (file `a` -> tree `a/b`).
-        let deletion_paths: HashSet<String> = valid_index_entries
+        let deletion_paths: HashSet<String> = current_index
+            .entries
             .keys()
             .filter(|path| selected(path).is_some() && !target_files.contains_key(*path))
             .cloned()
             .collect();
 
         for path in affected_paths {
-            if is_metadata_path(&path) {
-                conflicts.push(SafetyConflict {
-                    path: Some(path),
-                    message: "Reset path targets repository metadata (.rusty or .git)".to_string(),
-                    fatal: true,
-                });
-                continue;
-            }
-
             let target_blob = target_files.get(&path).cloned();
             let path_state = match inspect_path(&repo.root, &path) {
                 Ok(state) => state,
@@ -652,7 +583,7 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
                     if directory_contents_all_deleted(
                         &repo.root,
                         &path,
-                        &valid_index_entries,
+                        &current_index,
                         &target_files,
                         &selected,
                     ) {
@@ -676,13 +607,13 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
                 }
                 (Some(new_blob), PathState::File { hash, .. }) => {
                     if hash != new_blob {
-                        if !valid_index_entries.contains_key(&path) {
+                        if !current_index.contains(&path) {
                             conflicts.push(SafetyConflict {
                                 path: Some(path.clone()),
                                 message: "Untracked file would be overwritten by reset".to_string(),
                                 fatal: true,
                             });
-                        } else if valid_index_entries.get(&path) != Some(&hash) {
+                        } else if indexed_hash(&path) != Some(&hash) {
                             conflicts.push(SafetyConflict {
                                 path: Some(path.clone()),
                                 message: "Local tracked changes would be overwritten".to_string(),
@@ -713,7 +644,7 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
                     if directory_contents_all_deleted(
                         &repo.root,
                         &path,
-                        &valid_index_entries,
+                        &current_index,
                         &target_files,
                         &selected,
                     ) {
@@ -734,13 +665,13 @@ pub fn create_plan(repo: &Repository, request: &ResetRequest) -> Result<ResetPla
                     }
                 }
                 (None, PathState::File { hash, .. }) => {
-                    if !valid_index_entries.contains_key(&path) {
+                    if !current_index.contains(&path) {
                         conflicts.push(SafetyConflict {
                             path: Some(path.clone()),
                             message: "Untracked file would be removed".to_string(),
                             fatal: true,
                         });
-                    } else if valid_index_entries.get(&path) != Some(&hash) {
+                    } else if indexed_hash(&path) != Some(&hash) {
                         conflicts.push(SafetyConflict {
                             path: Some(path.clone()),
                             message: "Modified tracked file would be deleted".to_string(),
@@ -1177,13 +1108,9 @@ mod tests {
             yes: false,
         };
 
-        let plan = create_plan(&repo, &req).unwrap();
-        assert!(!plan.is_executable());
-        assert!(
-            plan.conflicts
-                .iter()
-                .any(|c| c.fatal && c.message.contains("repository metadata"))
-        );
+        // The shared tree reader rejects metadata before planning any writes.
+        let err = create_plan(&repo, &req).unwrap_err();
+        assert!(format!("{err:#}").contains("repository metadata"));
     }
 
     #[test]

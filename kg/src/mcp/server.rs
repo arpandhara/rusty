@@ -1,14 +1,17 @@
 //! Read loop, dual-era dispatch, cancellation, and stream discipline.
 
-use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 use serde_json::{Map, Value, json};
 
-
 use super::protocol::{
-    self, INVALID_REQUEST, LEGACY_FALLBACK_VERSION, LEGACY_PROTOCOL_VERSIONS, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MODERN_PROTOCOL_VERSION, RpcError, SERVER_NAME, SERVER_VERSION,
+    self, INVALID_REQUEST, LEGACY_FALLBACK_VERSION, LEGACY_PROTOCOL_VERSIONS, MAX_RESPONSE_BYTES,
+    MODERN_PROTOCOL_VERSION, RpcError, SERVER_NAME, SERVER_VERSION,
 };
 use super::snapshot::{Snapshot, SnapshotError};
 use super::tools::{self, ToolConfig, ToolOutcome};
@@ -26,7 +29,7 @@ pub struct Server {
     tool_config: ToolConfig,
     era: Era,
     legacy_initialized: bool,
-    cancelled: HashSet<String>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -36,99 +39,91 @@ impl Server {
             tool_config,
             era: Era::Undecided,
             legacy_initialized: false,
-            cancelled: HashSet::new(),
+            cancelled: Arc::default(),
         }
     }
 
     /// Serve newline-delimited JSON-RPC until EOF on `reader`.
-    pub fn run<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> io::Result<()> {
-        let mut buffer = Vec::new();
-        loop {
-            buffer.clear();
-            let read = reader.read_until(b'\n', &mut buffer)?;
-            if read == 0 {
-                break;
-            }
-
-            let has_newline = buffer.last() == Some(&b'\n');
-            let content_len = buffer.len() - usize::from(has_newline);
-            if content_len > MAX_REQUEST_BYTES {
-                if !has_newline {
-                    drain_line(&mut reader)?;
+    pub fn run<R: BufRead, W: Write + Send>(
+        &mut self,
+        mut reader: R,
+        mut writer: W,
+    ) -> io::Result<()> {
+        type Job = (Result<protocol::Request, Value>, Arc<AtomicBool>);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(4);
+            let worker = scope.spawn(move || -> io::Result<()> {
+                for (job, flag) in rx {
+                    self.cancelled = flag;
+                    let response = match job {
+                        Ok(request) if !self.cancelled.load(Ordering::Relaxed) => {
+                            self.handle(request)
+                        }
+                        Ok(_) => None,
+                        Err(error) => Some(error),
+                    };
+                    if let Some(response) = response
+                        && !self.cancelled.load(Ordering::Relaxed)
+                    {
+                        write_response(&mut writer, &response)?;
+                    }
+                    self.cancelled = Arc::default();
                 }
-                write_response(
-                    &mut writer,
-                    &protocol::failure(
-                        &None,
-                        &RpcError::new(
-                            INVALID_REQUEST,
-                            format!("request exceeds the {MAX_REQUEST_BYTES} byte limit"),
-                        ),
-                    ),
-                )?;
-                continue;
-            }
-
-            if has_newline {
-                buffer.pop();
-            }
-            if buffer.last() == Some(&b'\r') {
-                buffer.pop();
-            }
-
-            let line = match std::str::from_utf8(&buffer) {
-                Ok(line) => line,
-                Err(_) => {
-                    write_response(
-                        &mut writer,
-                        &protocol::failure(
+                self.snapshot.clear_cache();
+                writer.flush()
+            });
+            // Only in-flight IDs have a live flag. Unknown notifications
+            // cannot accumulate or cancel a future reuse of an ID.
+            let mut pending: Vec<(Value, Weak<AtomicBool>)> = Vec::new();
+            let mut buffer = Vec::new();
+            while let Some(frame) = protocol::read_frame(&mut reader, &mut buffer)? {
+                let job = match frame {
+                    Err(error) => Err(protocol::failure(&None, &error)),
+                    Ok(()) => match std::str::from_utf8(&buffer) {
+                        Ok(line) if line.trim().is_empty() => continue,
+                        Ok(line) => protocol::parse_request(line)
+                            .map_err(|failure| protocol::failure(&failure.id, &failure.error)),
+                        Err(_) => Err(protocol::failure(
                             &None,
                             &RpcError::new(protocol::PARSE_ERROR, "request is not valid UTF-8"),
-                        ),
-                    )?;
-                    continue;
+                        )),
+                    },
+                };
+                pending.retain(|(_, flag)| flag.strong_count() != 0);
+                let flag = Arc::new(AtomicBool::new(false));
+                if let Ok(request) = &job {
+                    if request.method == "notifications/cancelled" {
+                        let id = request.params_object().and_then(|p| p.get("requestId"));
+                        for (key, token) in &pending {
+                            if Some(key) == id
+                                && let Some(token) = token.upgrade()
+                            {
+                                token.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        continue;
+                    }
+                    if request.method == "tools/call"
+                        && let Some(id) = &request.id
+                    {
+                        pending.push((id.clone(), Arc::downgrade(&flag)));
+                    }
                 }
-            };
-
-            if line.trim().is_empty() {
-                continue;
+                if tx.send((job, flag)).is_err() {
+                    break;
+                }
             }
-
-            let response = match protocol::parse_request(line) {
-                Ok(request) => self.handle(request),
-                Err(failure) => Some(protocol::failure(&failure.id, &failure.error)),
-            };
-
-            if let Some(response) = response {
-                write_response(&mut writer, &response)?;
-            }
-        }
-
-        writer.flush()?;
-        self.snapshot.clear_cache();
-        Ok(())
+            drop(tx);
+            worker
+                .join()
+                .map_err(|_| io::Error::other("MCP worker stopped"))?
+        })
     }
 
     fn handle(&mut self, request: protocol::Request) -> Option<Value> {
         let id = request.id.clone();
 
         if request.method.starts_with("notifications/") {
-            // `notifications/initialized` and unknown notifications are silent
-            // by design; only cancellation is recorded.
-            if request.method == "notifications/cancelled"
-                && let Some(request_id) = request
-                    .params_object()
-                    .and_then(|params| params.get("requestId"))
-            {
-                self.cancelled.insert(protocol::id_key(request_id));
-            }
-            return None;
-        }
-
-        if request.method == "tools/call"
-            && let Some(id) = &id
-            && self.cancelled.remove(&protocol::id_key(id))
-        {
             return None;
         }
 
@@ -226,17 +221,17 @@ impl Server {
         }
 
         let tool_config = &self.tool_config;
-        let outcome = match self.snapshot.with_query(
-            |engine, _repo_name, state, stale| {
+        let outcome = match self
+            .snapshot
+            .with_query(|engine, _repo_name, state, stale| {
                 tools::call_with_state(
-                    engine,
+                    &engine.for_request(self.cancelled.clone()),
                     name,
                     arguments,
                     tool_config,
                     Some(tools::SnapshotState { state, stale }),
                 )
-            },
-        ) {
+            }) {
             Ok(outcome) => outcome,
             Err(SnapshotError::Busy) => {
                 ToolOutcome::error("knowledge graph store is busy; retry the tool call")
@@ -294,23 +289,12 @@ fn tool_result(outcome: ToolOutcome, modern: bool) -> Value {
     Value::Object(object)
 }
 
-fn drain_line<R: BufRead>(reader: &mut R) -> io::Result<()> {
-    let mut buffer = Vec::new();
-    loop {
-        buffer.clear();
-        let read = reader.read_until(b'\n', &mut buffer)?;
-        if read == 0 || buffer.last() == Some(&b'\n') {
-            return Ok(());
-        }
-    }
-}
-
 fn write_response<W: Write>(writer: &mut W, response: &Value) -> io::Result<()> {
     let mut line = serde_json::to_string(response)
         .unwrap_or_else(|error| format!(r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32603,"message":"serialization failed: {error}"}}}}"#));
 
     if line.len() > MAX_RESPONSE_BYTES {
-        let mut minimal = response.clone();
+        let mut minimal = json!({"jsonrpc":"2.0","id":response["id"]});
         let modern = response
             .get("result")
             .and_then(|result| result.get("resultType"))
@@ -331,6 +315,13 @@ fn write_response<W: Write>(writer: &mut W, response: &Value) -> io::Result<()> 
         });
     }
 
+    if line.len() > MAX_RESPONSE_BYTES {
+        line = protocol::failure(
+            &None,
+            &RpcError::new(INVALID_REQUEST, "response id exceeds byte limit"),
+        )
+        .to_string();
+    }
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()
@@ -340,6 +331,7 @@ fn write_response<W: Write>(writer: &mut W, response: &Value) -> io::Result<()> 
 mod tests {
     use super::*;
     use crate::Engine;
+    use crate::mcp::protocol::MAX_REQUEST_BYTES;
     use crate::persistence::SCHEMA_VERSION;
     use std::io::Cursor;
     use tempfile::tempdir;
@@ -498,6 +490,52 @@ mod tests {
         );
         assert_eq!(responses[0]["error"]["code"], INVALID_REQUEST);
         assert_eq!(responses[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn cancellation_only_affects_pending_jobs_and_allows_reusing_ids() {
+        use std::io::Read;
+        // Hold the first response until the reader has queued the tool call
+        // and consumed its cancellation, independent of thread scheduling.
+        struct SignalEof(mpsc::Sender<()>);
+        impl Read for SignalEof {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.send(()).unwrap();
+                Ok(0)
+            }
+        }
+        struct Gate(mpsc::Receiver<()>, Vec<u8>);
+        impl Write for Gate {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.1.is_empty() {
+                    self.0.recv().unwrap();
+                }
+                self.1.write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_dir, mut server) = fixture();
+        let meta = modern_meta();
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"_meta":meta["_meta"],"name":"kg_get_symbol","arguments":{"symbol":"load"}}});
+        let cancel =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}});
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping","params":meta});
+        let (tx, rx) = mpsc::channel();
+        let input = format!("{ping}\n{call}\n{cancel}\n{cancel}\n{call}\n");
+        let reader = io::BufReader::new(input.as_bytes().chain(SignalEof(tx)));
+        let mut output = Gate(rx, Vec::new());
+        server.run(reader, &mut output).unwrap();
+        let lines: Vec<Value> = String::from_utf8(output.1)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["id"], 2);
+        assert_eq!(lines[1]["result"]["isError"], false);
     }
 
     #[test]

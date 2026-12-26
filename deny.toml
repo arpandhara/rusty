@@ -1,0 +1,10 @@
+[advisories]
+# KG record schema 1 uses bincode's fixed-width encoding. Keep cargo audit's
+# maintenance warning visible until a migration is tested (see RELEASE.md).
+ignore = [
+    { id = "RUSTSEC-2025-0141", reason = "Unmaintained bincode 1.3.3; no patched release. Review at each release." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

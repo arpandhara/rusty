@@ -52,7 +52,7 @@ impl Default for RawExtractedFile {
 /// (`save`), a receiver chain (`record.save`), or a scoped path
 /// (`Index::load`). Arguments are not included. `line` is 1-based and `col` is
 /// the 0-based byte column reported by Tree-Sitter.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PendingCallSite {
     pub caller_uri: String,
     pub call_expr: String,
@@ -67,7 +67,7 @@ pub struct PendingCallSite {
 ///   `./utils`), not a resolved filesystem path;
 /// - `imported_symbol` is the imported name (`save`) or `*` for a module/glob;
 /// - `alias` is the local binding when one exists.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ImportRecord {
     pub source_path: String,
     pub imported_symbol: String,

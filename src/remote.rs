@@ -1,14 +1,13 @@
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use reqwest::blocking::Client;
+use reqwest::Method;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use crate::auth::Credentials;
+use crate::auth::RemoteClient;
 
 const WIRE_ENCODING: &str = "base64";
 
@@ -17,7 +16,8 @@ const WIRE_ENCODING: &str = "base64";
 // ============================================================
 
 pub fn add_remote(repo_path: &Path, name: &str, url: &str) -> Result<()> {
-    let config_path = repo_path.join("config");
+    let _guard = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Normal)?;
+    let config_path = crate::path_check::safe_join(repo_path, "config")?;
 
     let mut config = if config_path.exists() {
         let data = fs::read_to_string(&config_path)?;
@@ -38,7 +38,7 @@ pub fn add_remote(repo_path: &Path, name: &str, url: &str) -> Result<()> {
     config["remotes"][name] = json!(url.trim_end_matches('/'));
 
     let data = serde_json::to_string_pretty(&config)?;
-    fs::write(config_path, data)?;
+    crate::state::index::write_bytes_atomic(&config_path, data.as_bytes())?;
 
     println!("Added remote '{}' -> {}", name, url);
 
@@ -50,7 +50,7 @@ pub fn add_remote(repo_path: &Path, name: &str, url: &str) -> Result<()> {
 // ============================================================
 
 pub fn get_remote(repo_path: &Path, name: &str) -> Result<String> {
-    let config_path = repo_path.join("config");
+    let config_path = crate::path_check::safe_join(repo_path, "config")?;
 
     let data = fs::read_to_string(config_path)?;
     let config: serde_json::Value = serde_json::from_str(&data)?;
@@ -74,12 +74,8 @@ pub fn send_object(
     object_type: &str,
     hash: &str,
     data: &[u8],
-    creds: &Credentials,
+    creds: &RemoteClient,
 ) -> Result<()> {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-
     let body = json!({
         "type": object_type,
         "hash": hash,
@@ -89,11 +85,8 @@ pub fn send_object(
 
     let url = format!("{}/objects", origin.trim_end_matches('/'));
 
-    let response = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", creds.token))
-        .header("X-Rusty-Email", &creds.email)
-        .header("X-Rusty-Token", &creds.token)
+    let response = creds
+        .request(Method::POST, &url, 30)?
         .json(&body)
         .send()
         .context("Could not reach remote")?;
@@ -125,28 +118,28 @@ pub fn send_object(
 // CHECK IF OBJECT EXISTS
 // ============================================================
 
-pub fn object_exists(origin: &str, hash: &str, creds: &Credentials) -> Result<bool> {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-
+pub fn object_exists(origin: &str, hash: &str, creds: &RemoteClient) -> Result<bool> {
     let url = format!("{}/objects/{}/exists", origin.trim_end_matches('/'), hash);
 
-    let response = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", creds.token))
-        .header("X-Rusty-Email", &creds.email)
-        .header("X-Rusty-Token", &creds.token)
+    let response = creds
+        .request(Method::GET, &url, 30)?
         .send()
         .context("Could not reach remote")?;
 
-    if !response.status().is_success() {
+    if response.status().as_u16() == 404 {
         return Ok(false);
     }
+    anyhow::ensure!(
+        response.status().is_success(),
+        "Object check failed ({})",
+        response.status()
+    );
 
     let data: serde_json::Value = response.json()?;
 
-    Ok(data["exists"].as_bool().unwrap_or(false))
+    data["exists"]
+        .as_bool()
+        .context("Invalid object existence response")
 }
 
 // ============================================================
@@ -157,12 +150,8 @@ pub fn update_ref(
     origin: &str,
     branch_ref: &str,
     commit_hash: &str,
-    creds: &Credentials,
+    creds: &RemoteClient,
 ) -> Result<()> {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-
     let clean_branch = branch_ref.strip_prefix("refs/heads/").unwrap_or(branch_ref);
 
     let url = format!("{}/refs", origin.trim_end_matches('/'));
@@ -172,11 +161,8 @@ pub fn update_ref(
         "commitHash": commit_hash
     });
 
-    let response = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", creds.token))
-        .header("X-Rusty-Email", &creds.email)
-        .header("X-Rusty-Token", &creds.token)
+    let response = creds
+        .request(Method::POST, &url, 30)?
         .json(&body)
         .send()
         .context("Could not reach remote")?;
@@ -207,18 +193,11 @@ pub fn update_ref(
 // ============================================================
 
 #[allow(dead_code)]
-pub fn get_ref(origin: &str, branch: &str, creds: &Credentials) -> Result<String> {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-
+pub fn get_ref(origin: &str, branch: &str, creds: &RemoteClient) -> Result<String> {
     let url = format!("{}/refs/{}", origin.trim_end_matches('/'), branch);
 
-    let response = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", creds.token))
-        .header("X-Rusty-Email", &creds.email)
-        .header("X-Rusty-Token", &creds.token)
+    let response = creds
+        .request(Method::GET, &url, 30)?
         .send()
         .context("Could not reach remote")?;
 
@@ -242,18 +221,11 @@ pub fn get_ref(origin: &str, branch: &str, creds: &Credentials) -> Result<String
 // GET ALL REMOTE BRANCH REFERENCES
 // ============================================================
 
-pub fn get_all_refs(origin: &str, creds: &Credentials) -> Result<BTreeMap<String, String>> {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-
+pub fn get_all_refs(origin: &str, creds: &RemoteClient) -> Result<BTreeMap<String, String>> {
     let url = format!("{}/refs", origin.trim_end_matches('/'));
 
-    let response = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", creds.token))
-        .header("X-Rusty-Email", &creds.email)
-        .header("X-Rusty-Token", &creds.token)
+    let response = creds
+        .request(Method::GET, &url, 30)?
         .send()
         .context("Could not reach remote")?;
 
@@ -264,26 +236,33 @@ pub fn get_all_refs(origin: &str, creds: &Credentials) -> Result<BTreeMap<String
         anyhow::bail!("Could not fetch remote branches ({}): {}", status, body);
     }
 
-    let data: serde_json::Value = response.json()?;
-
+    #[derive(serde::Deserialize)]
+    struct RefList {
+        branches: Vec<Branch>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Branch {
+        branch: String,
+        #[serde(rename = "commitHash")]
+        hash: String,
+    }
+    let data: RefList = response.json().context("Malformed remote branch list")?;
     let mut refs = BTreeMap::new();
-
-    if let Some(branches) = data["branches"].as_array() {
-        for branch in branches {
-            let name = match branch["branch"].as_str() {
-                Some(name) if !name.trim().is_empty() => name.trim(),
-                _ => continue,
-            };
-
-            let hash = match branch["commitHash"].as_str() {
-                Some(hash) if !hash.trim().is_empty() => hash.trim(),
-                _ => continue,
-            };
-
-            refs.insert(name.to_string(), hash.to_string());
+    for Branch { branch, hash } in data.branches {
+        crate::state::refs::validate_branch_ref(&format!("refs/heads/{branch}"))?;
+        crate::path_check::validate_object_hash(&hash)?;
+        if branch.trim() != branch || refs.insert(branch, hash).is_some() {
+            anyhow::bail!("Invalid or duplicate remote branch");
         }
     }
-
+    for name in refs.keys() {
+        if name
+            .match_indices('/')
+            .any(|(end, _)| refs.contains_key(&name[..end]))
+        {
+            anyhow::bail!("Conflicting remote branch paths: {name}");
+        }
+    }
     Ok(refs)
 }
 
@@ -291,18 +270,11 @@ pub fn get_all_refs(origin: &str, creds: &Credentials) -> Result<BTreeMap<String
 // GET OBJECT FROM REMOTE
 // ============================================================
 
-pub fn get_object(origin: &str, hash: &str, creds: &Credentials) -> Result<serde_json::Value> {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-
+fn get_object(origin: &str, hash: &str, creds: &RemoteClient) -> Result<FetchedObject> {
     let url = format!("{}/objects/{}", origin.trim_end_matches('/'), hash);
 
-    let response = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", creds.token))
-        .header("X-Rusty-Email", &creds.email)
-        .header("X-Rusty-Token", &creds.token)
+    let response = creds
+        .request(Method::GET, &url, 30)?
         .send()
         .context("Could not reach remote")?;
 
@@ -313,8 +285,10 @@ pub fn get_object(origin: &str, hash: &str, creds: &Credentials) -> Result<serde
         anyhow::bail!("Failed to fetch object {} ({}): {}", hash, status, body);
     }
 
-    let data: serde_json::Value = response.json()?;
-
+    let data: FetchedObject = response.json()?;
+    if data.hash != hash {
+        anyhow::bail!("Remote returned the wrong object for {hash}");
+    }
     Ok(data)
 }
 
@@ -331,7 +305,7 @@ pub struct BatchCheckResult {
 pub fn check_objects_batch(
     origin: &str,
     hashes: &[String],
-    creds: &Credentials,
+    creds: &RemoteClient,
 ) -> Result<BatchCheckResult> {
     if hashes.is_empty() {
         return Ok(BatchCheckResult {
@@ -340,75 +314,28 @@ pub fn check_objects_batch(
         });
     }
 
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-
-    let url = format!("{}/objects/batch-check", origin.trim_end_matches('/'));
-
-    let body = json!({
-        "hashes": hashes
-    });
-
-    let response = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", creds.token))
-        .header("X-Rusty-Email", &creds.email)
-        .header("X-Rusty-Token", &creds.token)
-        .json(&body)
-        .send();
-
-    let response = match response {
-        Ok(r) => r,
-        Err(_) => {
-            // Fallback for older servers without batch-check:
-            // Query one-by-one
-            let mut existing = Vec::new();
-            let mut missing = Vec::new();
-            for h in hashes {
-                if object_exists(origin, h, creds).unwrap_or(false) {
-                    existing.push(h.clone());
-                } else {
-                    missing.push(h.clone());
-                }
-            }
-            return Ok(BatchCheckResult { existing, missing });
-        }
-    };
-
-    if !response.status().is_success() {
-        // Fallback gracefully to individual checks
+    let Some(response) = creds.batch(origin, "batch-check", &json!({"hashes": hashes}))? else {
         let mut existing = Vec::new();
         let mut missing = Vec::new();
         for h in hashes {
-            if object_exists(origin, h, creds).unwrap_or(false) {
+            if object_exists(origin, h, creds)? {
                 existing.push(h.clone());
             } else {
                 missing.push(h.clone());
             }
         }
         return Ok(BatchCheckResult { existing, missing });
+    };
+    let result: BatchCheckResult = response.json().context("Malformed object check")?;
+    let mut pending: HashSet<_> = hashes.iter().collect();
+    for hash in result.existing.iter().chain(&result.missing) {
+        anyhow::ensure!(
+            pending.remove(hash),
+            "Unexpected or duplicate object check result: {hash}"
+        );
     }
-
-    let result: serde_json::Value = response.json()?;
-    let existing = result["existing"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let missing = result["missing"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    Ok(BatchCheckResult { existing, missing })
+    anyhow::ensure!(pending.is_empty(), "Incomplete object check response");
+    Ok(result)
 }
 
 // ============================================================
@@ -424,17 +351,11 @@ pub struct BatchObjectPayload {
 pub fn send_objects_batch(
     origin: &str,
     objects: &[BatchObjectPayload],
-    creds: &Credentials,
+    creds: &RemoteClient,
 ) -> Result<()> {
     if objects.is_empty() {
         return Ok(());
     }
-
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
-
-    let url = format!("{}/objects/batch-store", origin.trim_end_matches('/'));
 
     let json_objects: Vec<serde_json::Value> = objects
         .iter()
@@ -448,31 +369,11 @@ pub fn send_objects_batch(
         })
         .collect();
 
-    let body = json!({
-        "objects": json_objects
-    });
-
-    let response = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", creds.token))
-        .header("X-Rusty-Email", &creds.email)
-        .header("X-Rusty-Token", &creds.token)
-        .json(&body)
-        .send();
-
-    let response = match response {
-        Ok(r) => r,
-        Err(_) => {
-            // Fallback: send one by one
-            for obj in objects {
-                send_object(origin, &obj.object_type, &obj.hash, &obj.data, creds)?;
-            }
-            return Ok(());
-        }
-    };
-
-    if !response.status().is_success() {
-        // Fallback to one-by-one upload
+    let body = BTreeMap::from([("objects", json_objects)]);
+    if let Some(mut response) = creds.batch(origin, "batch-store", &body)? {
+        std::io::copy(&mut response, &mut std::io::sink())?;
+    } else {
+        drop(body);
         for obj in objects {
             send_object(origin, &obj.object_type, &obj.hash, &obj.data, creds)?;
         }
@@ -487,33 +388,29 @@ pub fn send_objects_batch(
 // ============================================================
 
 #[derive(serde::Deserialize)]
-pub struct FetchedObject {
-    pub hash: String,
+struct FetchedObject {
+    hash: String,
     #[serde(rename = "type")]
-    #[allow(dead_code)]
-    pub object_type: String,
-    pub data: String,
+    object_type: String,
+    data: String,
     #[serde(default)]
-    pub encoding: Option<String>,
+    encoding: Option<String>,
 }
 
 impl FetchedObject {
-    pub fn bytes(&self) -> Result<Vec<u8>> {
-        if self.encoding.as_deref() == Some(WIRE_ENCODING) {
-            return BASE64
-                .decode(self.data.as_bytes())
-                .with_context(|| format!("Object {} from remote is not valid base64", self.hash));
-        }
-
-        let raw = self.data.as_bytes().to_vec();
-        if object_hash_matches(&self.hash, &raw) {
-            return Ok(raw);
-        }
-
-        if let Ok(decoded) = BASE64.decode(self.data.as_bytes()) {
-            if object_hash_matches(&self.hash, &decoded) {
-                return Ok(decoded);
+    fn bytes(&self) -> Result<Vec<u8>> {
+        match self.encoding.as_deref() {
+            None if crate::objects::hash_bytes(self.data.as_bytes()) == self.hash => {
+                return Ok(self.data.as_bytes().to_vec());
             }
+            None | Some(WIRE_ENCODING) => {}
+            Some(other) => anyhow::bail!("Unsupported object encoding: {other}"),
+        }
+        let decoded = BASE64
+            .decode(&self.data)
+            .with_context(|| format!("Object {} from remote is not valid base64", self.hash))?;
+        if crate::objects::hash_bytes(&decoded) == self.hash {
+            return Ok(decoded);
         }
 
         anyhow::bail!(
@@ -523,85 +420,67 @@ impl FetchedObject {
     }
 }
 
-fn object_hash_matches(expected: &str, data: &[u8]) -> bool {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize()) == expected
-}
-
 pub fn get_objects_batch(
     origin: &str,
+    kind: &str,
     hashes: &[String],
-    creds: &Credentials,
-) -> Result<Vec<FetchedObject>> {
+    creds: &RemoteClient,
+) -> Result<Vec<(String, Vec<u8>)>> {
     if hashes.is_empty() {
         return Ok(Vec::new());
     }
-
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
-
-    let url = format!("{}/objects/batch-get", origin.trim_end_matches('/'));
 
     let body = json!({
         "hashes": hashes
     });
 
-    let response = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", creds.token))
-        .header("X-Rusty-Email", &creds.email)
-        .header("X-Rusty-Token", &creds.token)
-        .json(&body)
-        .send();
-
-    let response = match response {
-        Ok(r) => r,
-        Err(_) => {
-            // Fallback: fetch one by one
-            let mut list = Vec::new();
-            for h in hashes {
-                if let Ok(obj_val) = get_object(origin, h, creds) {
-                    if let Ok(obj) = serde_json::from_value::<FetchedObject>(obj_val) {
-                        list.push(obj);
-                    }
-                }
-            }
-            return Ok(list);
+    #[derive(serde::Deserialize)]
+    struct Batch {
+        objects: Vec<FetchedObject>,
+    }
+    let objects = match creds.batch(origin, "batch-get", &body)? {
+        None => hashes
+            .iter()
+            .map(|hash| get_object(origin, hash, creds))
+            .collect::<Result<_>>()?,
+        Some(response) => {
+            response
+                .json::<Batch>()
+                .context("Malformed object batch")?
+                .objects
         }
     };
+    verify_batch(kind, hashes, objects)
+}
 
-    if !response.status().is_success() {
-        // Fallback to one-by-one
-        let mut list = Vec::new();
-        for h in hashes {
-            if let Ok(obj_val) = get_object(origin, h, creds) {
-                if let Ok(obj) = serde_json::from_value::<FetchedObject>(obj_val) {
-                    list.push(obj);
-                }
-            }
+fn verify_batch(
+    kind: &str,
+    hashes: &[String],
+    objects: Vec<FetchedObject>,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut missing: HashSet<_> = hashes.iter().map(String::as_str).collect();
+    let mut verified = Vec::new();
+    for obj in objects {
+        if obj.object_type != kind || !missing.remove(obj.hash.as_str()) {
+            anyhow::bail!(
+                "Unexpected or duplicate {} object {}",
+                obj.object_type,
+                obj.hash
+            );
         }
-        return Ok(list);
+        let bytes = obj.bytes()?;
+        verified.push((obj.hash, bytes));
     }
-
-    let result: serde_json::Value = response.json()?;
-    let mut list = Vec::new();
-
-    if let Some(arr) = result["objects"].as_array() {
-        for item in arr {
-            if let Ok(obj) = serde_json::from_value::<FetchedObject>(item.clone()) {
-                list.push(obj);
-            }
-        }
+    if let Some(hash) = missing.into_iter().next() {
+        anyhow::bail!("Incomplete remote batch: missing {kind} {hash}");
     }
-
-    Ok(list)
+    Ok(verified)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     const PNG_START_BYTES: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0xFE, 0xC3, 0x28, 0x00];
 
@@ -665,6 +544,26 @@ mod tests {
         );
 
         assert!(obj.bytes().is_err());
+    }
+
+    #[test]
+    fn rejects_valid_marked_base64_with_wrong_content() {
+        let obj = fetched_object(
+            sha256_hex(b"expected"),
+            BASE64.encode(b"other"),
+            Some(WIRE_ENCODING),
+        );
+        assert!(obj.bytes().unwrap_err().to_string().contains("corrupted"));
+    }
+
+    #[test]
+    fn requires_exact_typed_batch_membership() {
+        let object = || fetched_object(sha256_hex(b"a"), "a".into(), None);
+        let requested = [sha256_hex(b"a")];
+        assert!(verify_batch("tree", &requested, vec![object()]).is_err());
+        assert!(verify_batch("blob", &requested, vec![object(), object()]).is_err());
+        assert!(verify_batch("blob", &[sha256_hex(b"b")], vec![object()]).is_err());
+        assert!(verify_batch("blob", &requested, vec![]).is_err());
     }
 
     #[test]

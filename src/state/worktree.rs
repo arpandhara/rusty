@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -17,10 +17,10 @@ pub enum PathState {
     NonEmptyDirectory,
 }
 
-/// Verify that tracked files in the index have not been modified or deleted,
-/// and that no untracked file would be overwritten by `target_files`.
+/// Checkout replaces the whole index, including entries that match the disk.
 pub fn ensure_clean_working_tree(
     repo_path: &Path,
+    head_files: &BTreeMap<String, String>,
     target_files: &BTreeMap<String, String>,
 ) -> Result<()> {
     let repo_root = repo_path
@@ -29,6 +29,14 @@ pub fn ensure_clean_working_tree(
         .canonicalize()?;
 
     let index = Index::load(repo_path)?;
+    if index.entries.len() != head_files.len()
+        || index
+            .entries
+            .iter()
+            .any(|(path, entry)| head_files.get(path) != Some(&entry.blob_hash))
+    {
+        bail!("Cannot checkout: staged changes would be lost. Commit or stash them first.");
+    }
 
     // Check tracked files for modifications
     for (path, entry) in &index.entries {
@@ -41,35 +49,77 @@ pub fn ensure_clean_working_tree(
             );
         }
 
-        if file_path.is_file() {
-            let current_hash = objects::hash_file(&file_path)?;
-
-            if current_hash != entry.blob_hash {
-                anyhow::bail!(
-                    "Cannot proceed: local changes would be overwritten in '{}'",
-                    path
-                );
-            }
-        }
-    }
-
-    // Check untracked files that target branch would overwrite
-    for target_path in target_files.keys() {
-        let file_path = safe_join(&repo_root, target_path)?;
-
-        if file_path.exists() && !index.contains(target_path) {
-            anyhow::bail!(
-                "Cannot proceed: untracked file '{}' would be overwritten",
-                target_path
+        if !file_path.is_file() || objects::hash_file(&file_path)? != entry.blob_hash {
+            bail!(
+                "Cannot proceed: local changes would be overwritten in '{}'",
+                path
             );
         }
     }
 
+    check_destinations(repo_path, target_files.keys())
+}
+
+/// Check the complete write set, including conflict-only paths, before deleting
+/// anything. A tracked parent file can become a directory if it is being removed.
+pub fn check_destinations<'a>(
+    repo_path: &Path,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    let root = repo_path
+        .parent()
+        .context("Invalid repository path")?
+        .canonicalize()?;
+    let index = Index::load(repo_path)?;
+    let targets: BTreeSet<&str> = paths.into_iter().map(String::as_str).collect();
+    for path in index
+        .entries
+        .keys()
+        .filter(|p| !targets.contains(p.as_str()))
+    {
+        let removed = safe_join(&root, path)?;
+        if removed.try_exists()? && !removed.is_file() {
+            bail!("Cannot remove '{path}': expected a tracked file");
+        }
+    }
+    for &path in &targets {
+        let dest = safe_join(&root, path)?;
+        for (end, _) in path.match_indices('/') {
+            let parent = &path[..end];
+            if targets.contains(parent) {
+                bail!("Conflicting file and directory destinations: '{parent}' and '{path}'");
+            }
+            match fs::symlink_metadata(root.join(parent)) {
+                Ok(m) if m.is_dir() => {}
+                Ok(m) if m.is_file() && index.contains(parent) => continue,
+                Ok(_) => bail!("Cannot proceed: untracked file '{parent}' blocks '{path}'"),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match fs::symlink_metadata(dest) {
+            Ok(m) if index.contains(path) && m.is_file() => {}
+            Ok(_) => {
+                bail!("Cannot proceed: untracked file or directory '{path}' would be overwritten")
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(())
 }
 
 /// Restore working tree files to match `files`.
 /// Tracked files missing from `files` are removed.
+#[cfg(test)]
 pub fn restore_working_tree(repo_path: &Path, files: &BTreeMap<String, String>) -> Result<()> {
     let repo_root = repo_path
         .parent()
@@ -77,6 +127,9 @@ pub fn restore_working_tree(repo_path: &Path, files: &BTreeMap<String, String>) 
         .canonicalize()?;
 
     let current_index = Index::load(repo_path)?;
+    for hash in files.values() {
+        blob_path(repo_path, hash)?;
+    }
 
     // 1. Remove tracked files that do not exist in the target commit
     for path in current_index.entries.keys() {
@@ -174,7 +227,7 @@ fn collect_files(current: &Path, rel_path: &str, files: &mut Vec<String>) -> Res
 /// using it as a path component.
 pub fn blob_path(repo_path: &Path, blob_hash: &str) -> Result<PathBuf> {
     validate_object_hash(blob_hash)?;
-    let path = repo_path.join("objects").join("blobs").join(blob_hash);
+    let path = safe_join(repo_path, &format!("objects/blobs/{blob_hash}"))?;
     if !path.is_file() {
         bail!("Missing blob object {}", blob_hash);
     }
@@ -184,7 +237,12 @@ pub fn blob_path(repo_path: &Path, blob_hash: &str) -> Result<PathBuf> {
 /// Read a blob from the object store.
 pub fn read_blob(repo_path: &Path, blob_hash: &str) -> Result<Vec<u8>> {
     let path = blob_path(repo_path, blob_hash)?;
-    fs::read(&path).with_context(|| format!("Missing or unreadable blob object {}", blob_hash))
+    let bytes = fs::read(&path)
+        .with_context(|| format!("Missing or unreadable blob object {}", blob_hash))?;
+    if objects::hash_bytes(&bytes) != blob_hash {
+        bail!("Corrupt blob object {blob_hash}");
+    }
+    Ok(bytes)
 }
 
 /// Write `blob_hash` to `rel_path` using a temporary sibling file and an atomic
@@ -220,43 +278,22 @@ pub fn write_bytes_to_worktree(
     let parent = dest
         .parent()
         .with_context(|| format!("Path '{}' has no parent", dest.display()))?;
-    let file_name = dest
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-    let temp_path = parent.join(format!(
-        ".{}.rusty-tmp-{}",
-        file_name,
-        sanitize_operation_id(operation_id)
-    ));
-
-    // A previous crash may have left the same temporary name behind. It is
-    // safe to remove: the name is scoped to this operation id.
-    let _ = fs::remove_file(&temp_path);
-
-    let write_result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .with_context(|| {
-                format!("Failed to create temporary file '{}'", temp_path.display())
-            })?;
-        file.write_all(data)
-            .with_context(|| format!("Failed to write '{}'", temp_path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("Failed to fsync '{}'", temp_path.display()))?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(e);
+    // A matching name is not proof that an earlier operation owns a file.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".rusty-tmp-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
     }
-
+    let mut temp = builder
+        .tempfile_in(parent)
+        .with_context(|| format!("Cannot stage '{rel_path}' for {operation_id}"))?;
+    temp.write_all(data)?;
     if let Some(mode) = mode {
-        set_mode(&temp_path, mode)?;
+        set_mode(temp.path(), mode)?;
     }
+    temp.as_file().sync_all()?;
 
     // If a directory is in the way and it is empty, remove it. A non-empty
     // directory is rejected by plan validation, but we re-check here to avoid
@@ -276,23 +313,14 @@ pub fn write_bytes_to_worktree(
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            let _ = fs::remove_file(&temp_path);
             return Err(e).with_context(|| format!("Failed to inspect '{}'", dest.display()));
         }
     }
 
     crate::state::index::make_writable_best_effort(&dest);
 
-    if let Err(e) = fs::rename(&temp_path, &dest) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(e).with_context(|| {
-            format!(
-                "Failed to atomically replace '{}' (temporary file '{}')",
-                dest.display(),
-                temp_path.display()
-            )
-        });
-    }
+    temp.persist(&dest)
+        .with_context(|| format!("Failed to replace '{}'", dest.display()))?;
 
     crate::state::index::fsync_dir_best_effort(parent);
     Ok(())
@@ -333,35 +361,6 @@ pub fn prune_empty_parents(repo_root: &Path, rel_path: &str) {
         if fs::remove_dir(&current).is_err() {
             break;
         }
-    }
-}
-
-/// Remove a leftover temporary sibling file created by
-/// [`write_bytes_to_worktree`] for the given operation.
-pub fn remove_stale_temp_file(repo_root: &Path, rel_path: &str, operation_id: &str) -> Result<()> {
-    let dest = safe_join(repo_root, rel_path)?;
-    let Some(parent) = dest.parent() else {
-        return Ok(());
-    };
-    let file_name = dest
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-    let temp_path = parent.join(format!(
-        ".{}.rusty-tmp-{}",
-        file_name,
-        sanitize_operation_id(operation_id)
-    ));
-
-    match fs::remove_file(&temp_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| {
-            format!(
-                "Failed to remove stale temporary file '{}'",
-                temp_path.display()
-            )
-        }),
     }
 }
 
@@ -479,19 +478,6 @@ fn file_mode(meta: &fs::Metadata) -> Option<u32> {
         let _ = meta;
         None
     }
-}
-
-fn sanitize_operation_id(operation_id: &str) -> String {
-    operation_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

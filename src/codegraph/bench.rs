@@ -44,7 +44,7 @@ use super::config::KgConfig;
 use super::symbols::{SymbolInfo, SymbolParseCache, symbols_in_tree_files_with_skipped_cached};
 
 /// Schema version of the benchmark report.
-pub const BENCH_SCHEMA_VERSION: u32 = 3;
+pub const BENCH_SCHEMA_VERSION: u32 = 4;
 
 /// Fixed repository name so symbol URIs and export hashes do not depend on
 /// randomized temporary fixture paths.
@@ -65,8 +65,6 @@ const INDEXED_LOOKUP_BATCH: usize = 64;
 const SCAN_LOOKUP_BATCH: usize = 2;
 const EXPORT_BATCH: usize = 2;
 const PARSE_CACHE_BATCH: usize = 4;
-const MAX_REBUILD_SAMPLES: usize = 5;
-const MAX_MERGE_SAMPLES: usize = 5;
 
 /// Schema version of the whole-repository benchmark report.
 pub const REPO_BENCH_SCHEMA_VERSION: u32 = 1;
@@ -83,6 +81,7 @@ pub struct Latency {
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub p99_ms: f64,
+    pub stddev_ms: f64,
     pub samples: usize,
     /// Operations timed per sample; reported values are per operation.
     pub ops_per_sample: usize,
@@ -97,10 +96,14 @@ impl Latency {
     fn from_samples_with_ops(mut samples: Vec<f64>, ops_per_sample: usize) -> Self {
         samples.sort_by(|left, right| left.total_cmp(right));
         let count = samples.len();
+        let mean = samples.iter().sum::<f64>() / count.max(1) as f64;
+        let variance =
+            samples.iter().map(|ms| (ms - mean).powi(2)).sum::<f64>() / count.max(1) as f64;
         Self {
             p50_ms: percentile(&samples, 50.0),
             p95_ms: percentile(&samples, 95.0),
             p99_ms: percentile(&samples, 99.0),
+            stddev_ms: variance.sqrt(),
             samples: count,
             ops_per_sample,
         }
@@ -324,6 +327,8 @@ pub struct BaselineComparison {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BenchReport {
     pub schema_version: u32,
+    pub workload_id: String,
+    pub hook_batch_files: [usize; 3],
     pub fixture_files: usize,
     pub functions_per_file: usize,
     pub iterations: usize,
@@ -388,6 +393,7 @@ pub struct BenchReport {
     pub f4_catchup_invocations: usize,
     pub f4_changed_files: usize,
     pub f4_graph_equal: bool,
+    pub f4_manifest_equal: bool,
 
     // Merge pre-check.
     pub merge_precheck_ms: Latency,
@@ -420,23 +426,11 @@ pub fn run_bench(options: BenchOptions) -> Result<()> {
         return Ok(());
     }
 
+    let baseline = read_baseline(&options)?;
     let mut report = run_bench_report_with_options(&options)?;
-
-    if let Some(path) = &options.save_baseline {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating baseline directory {}", parent.display()))?;
-        }
-        let text = serde_json::to_string_pretty(&report)?;
-        fs::write(path, text)
-            .with_context(|| format!("writing baseline report {}", path.display()))?;
-    }
-
-    if let Some(path) = &options.baseline {
+    if let Some(reference) = &baseline {
         report.comparison = Some(compare_baseline(
-            path,
+            reference,
             &report,
             options.max_regression_pct,
             &options.waive,
@@ -459,7 +453,36 @@ pub fn run_bench(options: BenchOptions) -> Result<()> {
         );
     }
 
+    if let Some(path) = &options.save_baseline {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut tmp, &report)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)
+            .with_context(|| format!("publishing baseline {}", path.display()))?;
+    }
     Ok(())
+}
+
+fn read_baseline(options: &BenchOptions) -> Result<Option<serde_json::Value>> {
+    let Some(path) = &options.baseline else {
+        return Ok(None);
+    };
+    if let Some(output) = &options.save_baseline
+        && output.try_exists()?
+        && same_file::is_same_file(path, output)?
+    {
+        bail!("--baseline and --save-baseline refer to the same file");
+    }
+    let reference = serde_json::from_slice(
+        &fs::read(path).with_context(|| format!("reading baseline {}", path.display()))?,
+    )?;
+    validate_correctness(&reference).context("invalid benchmark baseline")?;
+    Ok(Some(reference))
 }
 
 /// Collect a benchmark report without printing it or comparing a baseline.
@@ -616,16 +639,14 @@ fn run_bench_report_with_options(options: &BenchOptions) -> Result<BenchReport> 
         },
     )?;
 
-    let rebuild_iterations = options.iterations.min(MAX_REBUILD_SAMPLES);
-    let rebuild_warmup = options.warmup.min(1);
     let rebuild_chunked = run_workload(
         &options,
         WorkloadSpec {
             name: "rebuild".to_string(),
             files,
             functions,
-            iterations: rebuild_iterations,
-            warmup: rebuild_warmup,
+            iterations: options.iterations,
+            warmup: options.warmup,
             chunk_size: options.chunk_size,
             repo: Some(source_repo.clone()),
             store: None,
@@ -641,8 +662,8 @@ fn run_bench_report_with_options(options: &BenchOptions) -> Result<BenchReport> 
             name: "rebuild".to_string(),
             files,
             functions,
-            iterations: rebuild_iterations,
-            warmup: rebuild_warmup,
+            iterations: options.iterations,
+            warmup: options.warmup,
             chunk_size: files.max(1),
             repo: Some(source_repo.clone()),
             store: None,
@@ -653,16 +674,14 @@ fn run_bench_report_with_options(options: &BenchOptions) -> Result<BenchReport> 
         },
     )?;
 
-    let merge_iterations = options.iterations.min(MAX_MERGE_SAMPLES);
-    let merge_warmup = options.warmup.min(1);
     let merge = run_workload(
         &options,
         WorkloadSpec {
             name: "merge".to_string(),
             files,
             functions,
-            iterations: merge_iterations,
-            warmup: merge_warmup,
+            iterations: options.iterations,
+            warmup: options.warmup,
             chunk_size: options.chunk_size,
             repo: Some(merge_fixture.dir.path().to_path_buf()),
             store: None,
@@ -673,16 +692,14 @@ fn run_bench_report_with_options(options: &BenchOptions) -> Result<BenchReport> 
         },
     )?;
 
-    let catch_up_iterations = options.iterations.min(MAX_MERGE_SAMPLES);
-    let catch_up_warmup = options.warmup.min(1);
     let f4 = run_workload(
         &options,
         WorkloadSpec {
             name: "f4_catchup".to_string(),
             files,
             functions,
-            iterations: catch_up_iterations,
-            warmup: catch_up_warmup,
+            iterations: options.iterations,
+            warmup: options.warmup,
             chunk_size: options.chunk_size,
             repo: Some(catch_up_fixture.dir.path().to_path_buf()),
             store: Some(catch_up_fixture.store_dir.clone()),
@@ -780,8 +797,13 @@ fn run_bench_report_with_options(options: &BenchOptions) -> Result<BenchReport> 
         token_queries: token_bench.peak_rss_bytes,
     };
 
-    Ok(BenchReport {
+    let report = BenchReport {
         schema_version: BENCH_SCHEMA_VERSION,
+        workload_id: format!(
+            "synthetic-v4:{files}x{functions}:chunk{}:samples{}:warmup{}:isolated{}",
+            options.chunk_size, options.iterations, options.warmup, options.isolate_memory
+        ),
+        hook_batch_files: [1, files.min(10), files.min(100)],
         fixture_files: files,
         functions_per_file: functions,
         iterations: options.iterations,
@@ -832,10 +854,13 @@ fn run_bench_report_with_options(options: &BenchOptions) -> Result<BenchReport> 
         f4_catchup_invocations,
         f4_changed_files,
         f4_graph_equal,
+        f4_manifest_equal: f4.flag("f4_manifest_equal")?,
         merge_precheck_ms: merge_precheck,
         token_queries,
         comparison: None,
-    })
+    };
+    validate_correctness(&serde_json::to_value(&report)?)?;
+    Ok(report)
 }
 
 fn repo_engine_config(store_dir: &Path, chunk_size: usize) -> EngineConfig {
@@ -869,7 +894,7 @@ fn run_repo_bench_report(options: &BenchOptions, repo_path: &Path) -> Result<Rep
     let mut engine = Engine::open_with_config(&repo_path, config.clone())?;
     let index_report = engine.index_repository()?;
     let repo_name = engine.repo_name().to_string();
-    let stats = engine.graph().stats();
+    let stats = engine.graph()?.stats();
     let verify = engine.store().verify()?;
     drop(engine);
     let store_bytes = fs::metadata(store_dir.join(kg::DEFAULT_GRAPH_FILE))?.len();
@@ -966,7 +991,7 @@ fn prepare_store(
             index_report.files_indexed
         );
     }
-    let stats = engine.graph().stats();
+    let stats = engine.graph()?.stats();
     let verify = engine.store().verify()?;
     let encoding_stats = engine.store().encoding_stats()?;
     drop(engine);
@@ -1235,9 +1260,10 @@ fn worker_hook(spec: &WorkloadSpec, capture_peak: bool) -> Result<WorkerOutput> 
 
     let paths = fixture_paths(spec.files);
     let variants = hook_variants(repo, &paths)?;
-    let initial = engine.graph().stats();
+    let initial = engine.graph()?.stats();
 
     let mut output = WorkerOutput::new("hook");
+    let mut phase = 0;
     for (batch_size, metric) in [
         (1usize, "hook_1_file_ms"),
         (10usize, "hook_10_files_ms"),
@@ -1248,13 +1274,15 @@ fn worker_hook(spec: &WorkloadSpec, capture_peak: bool) -> Result<WorkerOutput> 
             &paths,
             &variants,
             batch_size,
+            phase,
             spec.iterations,
             spec.warmup,
         )?;
         output.set_latency(metric, latency);
+        phase += spec.iterations + spec.warmup;
     }
 
-    let final_stats = engine.graph().stats();
+    let final_stats = engine.graph()?.stats();
     let stable = final_stats.total_nodes == initial.total_nodes
         && final_stats.total_edges == initial.total_edges
         && final_stats.total_files == initial.total_files
@@ -1295,6 +1323,7 @@ fn measure_hook_batch(
     paths: &[String],
     variants: &[(String, String)],
     batch_size: usize,
+    phase: usize,
     iterations: usize,
     warmup: usize,
 ) -> Result<Latency> {
@@ -1306,7 +1335,7 @@ fn measure_hook_batch(
             .iter()
             .map(|&index| {
                 let (variant_a, variant_b) = &variants[index];
-                let content = if (step + index) % 2 == 0 {
+                let content = if (phase + step + index) % 2 == 0 {
                     variant_a.clone()
                 } else {
                     variant_b.clone()
@@ -1321,6 +1350,12 @@ fn measure_hook_batch(
                 "benchmark hook failed for {} file(s): {}",
                 report.failures.len(),
                 report.failures[0].message
+            );
+        }
+        if report.updated != batch_size {
+            bail!(
+                "benchmark hook updated {} of {batch_size} files",
+                report.updated
             );
         }
         Ok(())
@@ -1398,7 +1433,7 @@ fn worker_query(spec: &WorkloadSpec, capture_peak: bool) -> Result<WorkerOutput>
     // full in-memory graph in this process.
     let lazy_peak_rss = if capture_peak { peak_rss_bytes() } else { None };
 
-    let _graph = engine.graph();
+    let _graph = engine.graph()?;
     let memory_query = engine.query();
     if memory_query.is_store_backed() {
         bail!("query engine stayed store-backed after loading the graph");
@@ -1433,7 +1468,7 @@ fn worker_eager_open(spec: &WorkloadSpec, capture_peak: bool) -> Result<WorkerOu
         if !engine.graph_loaded() {
             bail!("eager writer open did not load the graph");
         }
-        std::hint::black_box(engine.graph().node_count());
+        std::hint::black_box(engine.graph()?.node_count());
         Ok(())
     })?;
     let mut output = WorkerOutput::new("eager_open");
@@ -1531,13 +1566,13 @@ fn worker_export(spec: &WorkloadSpec, capture_peak: bool, streaming: bool) -> Re
         Ok(output)
     } else {
         let latency = measure_repeated(spec.iterations, spec.warmup, EXPORT_BATCH, |_| {
-            let report = engine.query().export(export_opts.clone());
+            let report = engine.query().export(export_opts.clone())?;
             let text =
                 kg::QueryOutput::Export(&report).render(OutputFormat::Json, render_opts.clone());
             std::hint::black_box(text.len());
             Ok(())
         })?;
-        let report = engine.query().export(export_opts);
+        let report = engine.query().export(export_opts)?;
         let text = kg::QueryOutput::Export(&report).render(OutputFormat::Json, render_opts);
         let bytes = text.len() as u64;
         let sha256 = hex::encode(Sha256::digest(text.as_bytes()));
@@ -1730,25 +1765,21 @@ fn worker_rebuild(spec: &WorkloadSpec, capture_peak: bool) -> Result<WorkerOutpu
 
 fn graph_digest(store: &kg::GraphStore) -> Result<String> {
     let mut hasher = Sha256::new();
+    // Both iterators are canonical. Hash complete records (including spans,
+    // signatures, confidence and call sites), with unambiguous boundaries.
     hasher.update(b"nodes\0");
     store.for_each_node(|node| {
-        hasher.update(node.uri().as_str().as_bytes());
-        hasher.update([0]);
-        hasher.update(node.name().as_bytes());
-        hasher.update([0]);
-        hasher.update(node.file_path().as_bytes());
-        hasher.update([0]);
-        hasher.update(format!("{:?}", node.kind()).as_bytes());
+        hasher.update(
+            serde_json::to_vec(&node).map_err(|e| kg::StorageError::Integrity(e.to_string()))?,
+        );
         hasher.update([0xff]);
         Ok(true)
     })?;
     hasher.update(b"edges\0");
     store.for_each_edge_ordered(|edge| {
-        hasher.update(edge.source_uri().as_str().as_bytes());
-        hasher.update([0]);
-        hasher.update(edge.kind().as_str().as_bytes());
-        hasher.update([0]);
-        hasher.update(edge.target_uri().as_str().as_bytes());
+        hasher.update(
+            serde_json::to_vec(&edge).map_err(|e| kg::StorageError::Integrity(e.to_string()))?,
+        );
         hasher.update([0xff]);
         Ok(true)
     })?;
@@ -1809,10 +1840,14 @@ fn worker_f4_catchup(spec: &WorkloadSpec, capture_peak: bool) -> Result<WorkerOu
     let catchup_engine = Engine::open_readonly(root, config.engine_config())?;
     let verify = catchup_engine.store().verify()?;
     let catchup_digest = graph_digest(catchup_engine.store())?;
+    let target_tree = crate::commit::get_commit(&repo_path, target)?.tree;
+    let expected = crate::tree::load_tree_files(&repo_path, &target_tree)?;
+    let manifest_equal = catchup_engine.store().file_manifest()? == expected;
     drop(catchup_engine);
     let mut rebuild_engine = Engine::open_with_config(root, config.engine_config())?;
     rebuild_engine.index_repository()?;
     let rebuild_digest = graph_digest(rebuild_engine.store())?;
+    let rebuild_engine_manifest_equal = rebuild_engine.store().file_manifest()? == expected;
     let rebuild_verify = rebuild_engine.store().verify()?;
     let graph_equal = catchup_digest == rebuild_digest
         && verify.nodes == rebuild_verify.nodes
@@ -1828,6 +1863,10 @@ fn worker_f4_catchup(spec: &WorkloadSpec, capture_peak: bool) -> Result<WorkerOu
         verify.nodes > 0 && verify.edges > 0 && verify.files > 0,
     );
     output.set_flag("f4_graph_equal", graph_equal);
+    output.set_flag(
+        "f4_manifest_equal",
+        manifest_equal && rebuild_engine_manifest_equal,
+    );
     output.peak_rss_bytes = catchup_peak;
     Ok(output)
 }
@@ -3149,18 +3188,24 @@ impl CatchUpFixture {
         let base = crate::commit::create_commit(&repo_path, "bench base".to_string())?;
         // Seed the graph and cursor at the base commit, then advance the VCS
         // tree without running graph hooks so the prepared store is stale.
-        for _ in 0..=base_files.div_ceil(64) {
+        // Hooks are disabled in the fixture. A reader must never initialize
+        // the store as a side effect of checking its cursor.
+        for _ in 0..base_files.div_ceil(64) {
+            super::hooks::reconcile_to_commit(&repo_path, &base, HookEvent::PostCommit, &config)?;
             if catch_up_reached(dir.path(), &config, &base)? {
                 break;
             }
-            super::hooks::reconcile_to_commit(&repo_path, &base, HookEvent::PostCommit, &config)?;
         }
         if !catch_up_reached(dir.path(), &config, &base)? {
             bail!("failed to seed the catch-up fixture at its base commit");
         }
 
         let add_count = usize::from(changed_files >= 2);
-        let delete_count = usize::from(changed_files >= 3);
+        let delete_count = if changed_files >= 3 {
+            (changed_files / 4).max(1)
+        } else {
+            0
+        };
         let modify_count = changed_files - add_count - delete_count;
         let mut staged_paths = Vec::with_capacity(changed_files);
         for index in 0..modify_count {
@@ -3182,13 +3227,11 @@ impl CatchUpFixture {
             staged_paths.push(path);
         }
         if delete_count > 0 {
-            let deleted = base_paths
-                .last()
-                .cloned()
-                .expect("base_files is at least one");
-            let _ = fs::remove_file(dir.path().join(&deleted));
             let mut index = crate::index::Index::load(&repo_path)?;
-            index.remove(&deleted);
+            for deleted in base_paths.iter().rev().take(delete_count) {
+                fs::remove_file(dir.path().join(deleted))?;
+                index.remove(deleted);
+            }
             index.save(&repo_path)?;
         }
         stage_files(dir.path(), &repo_path, &staged_paths)?;
@@ -3253,12 +3296,14 @@ impl MergeFixture {
         fs::write(repo_path.join("config"), "{\n    \"remotes\": {}\n}\n")?;
 
         let config = KgConfig::default();
-        // Index the current (theirs) tree once so pre-check impact queries run
-        // against a real graph; drop the engine before workers open the store.
-        {
-            let mut engine = Engine::open_with_config(dir.path(), config.engine_config())?;
-            engine.index_repository()?;
-        }
+        // The precheck consumes an `ours` snapshot and builds `theirs` in scratch.
+        super::hooks::reconcile_to_commit_with_limit(
+            &repo_path,
+            &ours,
+            HookEvent::Manual,
+            &config,
+            usize::MAX,
+        )?;
 
         Ok(Self {
             dir,
@@ -3297,13 +3342,21 @@ fn fixture_source(file_index: usize, functions: usize, marker: &str) -> String {
     let mut source = String::new();
     for function_index in 0..functions.max(1) {
         let next = (function_index + 1) % functions.max(1);
-        let call = if functions > 1 {
+        let mut call = if functions > 1 {
             format!("    fn_{file_index}_{next}();\n")
         } else {
             String::new()
         };
+        if file_index > 0 && function_index == 0 {
+            call.push_str("    fn_0_0();\n");
+        }
+        let result = if marker == "second" && function_index == 0 {
+            "u64"
+        } else {
+            "u32"
+        };
         source.push_str(&format!(
-            "pub fn fn_{file_index}_{function_index}() -> u32 {{\n    // {marker}\n{call}    0\n}}\n\n"
+            "pub fn fn_{file_index}_{function_index}() -> {result} {{\n    // {marker}\n{call}    0\n}}\n\n"
         ));
     }
     source
@@ -3482,6 +3535,10 @@ fn print_repo_report(report: &RepoBenchReport) {
 }
 
 fn print_report(report: &BenchReport) {
+    println!(
+        "workload: {} (hook files: {:?})",
+        report.workload_id, report.hook_batch_files
+    );
     println!("rusty graph bench (schema {})", report.schema_version);
     println!(
         "fixture_files: {} (functions_per_file={}, iterations={}, warmup={}, chunk_size={})",
@@ -3686,27 +3743,101 @@ impl BenchReport {
     }
 }
 
+fn validate_correctness(value: &serde_json::Value) -> Result<()> {
+    if value["schema_version"] != BENCH_SCHEMA_VERSION {
+        bail!("benchmark schema mismatch; regenerate a v{BENCH_SCHEMA_VERSION} baseline");
+    }
+    for flag in [
+        "/encoding/verified",
+        "/encoding/file_indices_present",
+        "/hook_graph_stable",
+        "/query_store_backed",
+        "/query_store_equivalence",
+        "/export_bytes_equal",
+        "/parse_cache_equivalence",
+        "/f1_nodes_equivalent",
+        "/f1_edges_equivalent",
+        "/f1_store_verified",
+        "/f3_graph_equal",
+        "/f4_graph_equal",
+        "/f4_manifest_equal",
+        "/token_queries/store_backed",
+        "/token_queries/all_deterministic",
+        "/token_queries/all_expected_symbols_present",
+    ] {
+        if value.pointer(flag).and_then(|v| v.as_bool()) != Some(true) {
+            bail!("benchmark correctness check failed: {flag}");
+        }
+    }
+    for flag in [
+        "/query_graph_loaded_after",
+        "/token_queries/graph_loaded_after",
+    ] {
+        if value.pointer(flag).and_then(|v| v.as_bool()) != Some(false) {
+            bail!("benchmark unexpectedly materialized the graph: {flag}");
+        }
+    }
+    let entries = value["token_queries"]["entries"]
+        .as_array()
+        .context("missing token entries")?;
+    if entries.len() != 16
+        || entries
+            .iter()
+            .any(|e| e["deterministic"] != true || e["expected_symbols_present"] != true)
+    {
+        bail!("benchmark token task parity failed");
+    }
+    if value["comparison"]["passed"] == false {
+        bail!("benchmark baseline previously failed its regression gate");
+    }
+    Ok(())
+}
+
+fn check_sampling(name: &str, baseline: &serde_json::Value, current: &Latency) -> Result<()> {
+    if baseline["samples"] != current.samples
+        || baseline["ops_per_sample"] != current.ops_per_sample
+    {
+        bail!("benchmark sampling mismatch: {name}");
+    }
+    Ok(())
+}
+
 fn compare_baseline(
-    path: &Path,
+    value: &serde_json::Value,
     report: &BenchReport,
     max_regression_pct: f64,
     waiver_specs: &[String],
 ) -> Result<BaselineComparison> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("reading baseline report {}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .with_context(|| format!("parsing baseline report {}", path.display()))?;
-    let baseline_schema = value
-        .get("schema_version")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| anyhow!("baseline report is missing schema_version"))?
-        as u32;
-    if baseline_schema != BENCH_SCHEMA_VERSION {
-        bail!(
-            "baseline schema {} does not match current schema {}; regenerate the baseline",
-            baseline_schema,
-            BENCH_SCHEMA_VERSION
-        );
+    validate_correctness(value)?;
+    let current = serde_json::to_value(report)?;
+    validate_correctness(&current)?;
+    for field in [
+        "workload_id",
+        "fixture_files",
+        "functions_per_file",
+        "chunk_size",
+        "iterations",
+        "warmup",
+        "hook_batch_files",
+        "graph_nodes",
+        "graph_edges",
+        "f4_changed_files",
+        "f4_catchup_invocations",
+    ] {
+        if value[field] != current[field] {
+            bail!("benchmark workload mismatch: {field}");
+        }
+    }
+    for field in [
+        "target_symbol",
+        "callchain_from",
+        "callchain_to",
+        "token_estimator",
+        "oracle_methodology",
+    ] {
+        if value["token_queries"][field] != current["token_queries"][field] {
+            bail!("benchmark token workload mismatch: {field}");
+        }
     }
 
     let metrics = report.latency_metrics();
@@ -3769,6 +3900,7 @@ fn compare_baseline(
     let mut comparisons = Vec::with_capacity(metrics.len() + token_latency_items.len());
     let mut failed_metrics = Vec::new();
     for (name, latency) in metrics {
+        check_sampling(name, &value[name], latency)?;
         let baseline_p95 = value
             .get(name)
             .and_then(|metric| metric.get("p95_ms"))
@@ -3806,19 +3938,20 @@ fn compare_baseline(
                 )
             })?;
 
-        for (suffix, field, current_p95) in [
+        for (suffix, field, latency) in [
             (
                 "warm_ms",
                 "warm_query_render_ms",
-                entry.warm_query_render_ms.p95_ms,
+                entry.warm_query_render_ms,
             ),
             (
                 "cold_ms",
                 "cold_open_query_render_ms",
-                entry.cold_open_query_render_ms.p95_ms,
+                entry.cold_open_query_render_ms,
             ),
         ] {
             let metric_name = format!("token_{}_{}_{suffix}", entry.task, entry.format);
+            check_sampling(&metric_name, &baseline_entry[field], &latency)?;
             let baseline_p95 = baseline_entry
                 .get(field)
                 .and_then(|metric| metric.get("p95_ms"))
@@ -3833,7 +3966,7 @@ fn compare_baseline(
             push_latency_comparison(
                 &metric_name,
                 baseline_p95,
-                current_p95,
+                latency.p95_ms,
                 max_regression_pct,
                 &waiver_map,
                 &mut comparisons,
@@ -3888,7 +4021,7 @@ fn compare_baseline(
     }
 
     Ok(BaselineComparison {
-        baseline_schema_version: baseline_schema,
+        baseline_schema_version: BENCH_SCHEMA_VERSION,
         max_regression_pct,
         metrics: comparisons,
         token_comparisons,
@@ -4120,26 +4253,76 @@ mod tests {
     }
 
     #[test]
+    fn baseline_aliases_are_rejected_before_running_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("before.json");
+        let alias = dir.path().join("alias.json");
+        fs::write(&path, b"reference").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        for output in [dir.path().join("./before.json"), alias] {
+            let options = BenchOptions {
+                baseline: Some(path.clone()),
+                save_baseline: Some(output),
+                ..small_options()
+            };
+            assert!(
+                run_bench(options)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("same file")
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"reference");
+        }
+    }
+
+    #[test]
+    fn digest_detects_signature_only_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "pub fn f() {}").unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        engine.index_repository().unwrap();
+        let store = engine.store();
+        let before = graph_digest(store).unwrap();
+        let node = store.nodes_by_name("f").unwrap().pop().unwrap();
+        let mut batch = kg::WriteBatch::new();
+        batch.put_node(node.with_signature("pub fn f(value: u64)"));
+        store.write_batch(&batch).unwrap();
+        assert_ne!(graph_digest(store).unwrap(), before);
+    }
+
+    #[test]
     fn baseline_gate_rejects_p95_regressions_and_honors_waivers() {
         let options = normalize_options(small_options());
         let report = run_bench_report_with_options(&options).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let baseline_path = dir.path().join("baseline.json");
-
         let mut baseline = serde_json::to_value(&report).unwrap();
+        assert_eq!(report.hook_batch_files, [1, 8, 8]);
+        for field in [
+            "fixture_files",
+            "functions_per_file",
+            "chunk_size",
+            "iterations",
+            "warmup",
+        ] {
+            let mut incompatible = baseline.clone();
+            incompatible[field] = serde_json::json!(123);
+            assert!(compare_baseline(&incompatible, &report, 100.0, &[]).is_err());
+        }
+        let mut incorrect = report.clone();
+        incorrect.export_bytes_equal = false;
+        assert!(compare_baseline(&baseline, &incorrect, 100.0, &[]).is_err());
+        let mut wrong = baseline.clone();
+        wrong["f4_manifest_equal"] = false.into();
+        assert!(compare_baseline(&wrong, &report, 100.0, &[]).is_err());
+        let mut changed_sampling = baseline.clone();
+        changed_sampling["f3_rebuild_chunked_ms"]["samples"] = 42.into();
+        assert!(compare_baseline(&changed_sampling, &report, 100.0, &[]).is_err());
         baseline["hook_1_file_ms"]["p95_ms"] = serde_json::json!(0.0);
         if let Some(entries) = baseline["token_queries"]["entries"].as_array_mut() {
             if let Some(first) = entries.first_mut() {
                 first["estimated_tokens"] = serde_json::json!(1);
             }
         }
-        fs::write(
-            &baseline_path,
-            serde_json::to_string_pretty(&baseline).unwrap(),
-        )
-        .unwrap();
-
-        let failed = compare_baseline(&baseline_path, &report, 5.0, &[]).unwrap();
+        let failed = compare_baseline(&baseline, &report, 5.0, &[]).unwrap();
         assert!(!failed.passed);
         assert!(
             failed
@@ -4160,7 +4343,7 @@ mod tests {
         assert!(!hook_metric.waived);
 
         let waived = compare_baseline(
-            &baseline_path,
+            &baseline,
             &report,
             5.0,
             &[
@@ -4176,13 +4359,8 @@ mod tests {
         assert_eq!(waived.waivers[1].metric, "token_overview_compact_tokens");
         assert_eq!(waived.waivers[1].reason, "documented format expansion");
 
-        let err = compare_baseline(
-            &baseline_path,
-            &report,
-            5.0,
-            &["hook_1_file_ms=".to_string()],
-        )
-        .unwrap_err();
+        let err = compare_baseline(&baseline, &report, 5.0, &["hook_1_file_ms=".to_string()])
+            .unwrap_err();
         assert!(err.to_string().contains("reason must be non-empty"));
     }
 }

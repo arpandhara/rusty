@@ -18,4 +18,4 @@ on stable, so regressions still fail the normal `cargo test` gate.
 |---|---|
 | `codec` | `decode_record::<CodeEdge>`, `CodeEntityNode`, `FileIndex` |
 | `uri` | `SymbolUri::from_str`, `parse_git_status`, `parse_changed_paths` |
-| `mcp_framing` | `mcp::protocol::parse_request` |
+| `mcp_framing` | `mcp::protocol::read_frame` followed by `parse_request` for accepted UTF-8 frames |

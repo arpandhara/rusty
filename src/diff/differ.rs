@@ -378,24 +378,24 @@ fn patience_range(
     for &s in a_slice {
         *a_counts.entry(s).or_insert(0) += 1;
     }
-    let mut b_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for &s in b_slice {
-        *b_counts.entry(s).or_insert(0) += 1;
+    let mut b_positions = std::collections::HashMap::new();
+    for (ib, &s) in b_slice.iter().enumerate() {
+        b_positions
+            .entry(s)
+            .and_modify(|pos| *pos = None)
+            .or_insert(Some(ib));
     }
 
     let mut anchors: Vec<(usize, usize)> = Vec::new(); // (a_index, b_index) absolute
     for (ia, &s) in a_slice.iter().enumerate() {
-        if a_counts.get(s).copied() == Some(1) && b_counts.get(s).copied() == Some(1) {
-            // Find the matching index in b.
-            if let Some(ib) = b_slice.iter().position(|&t| t == s) {
-                anchors.push((a_off + ia, b_off + ib));
-            }
+        if a_counts[s] == 1
+            && let Some(&Some(ib)) = b_positions.get(s)
+        {
+            anchors.push((a_off + ia, b_off + ib));
         }
     }
 
-    // Sort anchors by a index; find longest increasing subsequence by b index
-    // to get a valid common subsequence.
-    anchors.sort_by_key(|&(ia, _)| ia);
+    // Enumeration already orders anchors by the first input.
     let lis = longest_increasing_subsequence(&anchors);
 
     if lis.is_empty() {
@@ -697,7 +697,8 @@ pub fn ops_to_file_diff(
                 for t in 0..*len {
                     lines.push(DiffLine {
                         r#type: LineType::Context,
-                        content: old[*a_index + t].to_string(),
+                        content: old[*a_index + t].trim_end_matches('\n').to_owned(),
+                        terminated: old[*a_index + t].ends_with('\n'),
                         old_lineno: Some(oa + 1 + t),
                         new_lineno: Some(ob + 1 + t),
                     });
@@ -708,7 +709,8 @@ pub fn ops_to_file_diff(
             Op::Delete { a_index } => {
                 lines.push(DiffLine {
                     r#type: LineType::Delete,
-                    content: old[*a_index].to_string(),
+                    content: old[*a_index].trim_end_matches('\n').to_owned(),
+                    terminated: old[*a_index].ends_with('\n'),
                     old_lineno: Some(oa + 1),
                     new_lineno: None,
                 });
@@ -717,7 +719,8 @@ pub fn ops_to_file_diff(
             Op::Insert { b_index } => {
                 lines.push(DiffLine {
                     r#type: LineType::Add,
-                    content: new[*b_index].to_string(),
+                    content: new[*b_index].trim_end_matches('\n').to_owned(),
+                    terminated: new[*b_index].ends_with('\n'),
                     old_lineno: None,
                     new_lineno: Some(ob + 1),
                 });
@@ -726,48 +729,34 @@ pub fn ops_to_file_diff(
         }
     }
 
-    let mut hunks: Vec<Hunk> = Vec::new();
-    let mut i = 0;
-    let n = lines.len();
-
-    while i < n {
-        if lines[i].r#type == LineType::Context {
-            i += 1;
+    // Each edit contributes a half-open window. Merge touching windows too:
+    // no equal lines are omitted between them.
+    let mut windows: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.r#type == LineType::Context {
             continue;
         }
-
-        // Start of a change group. Extend backward up to `context` context lines.
-        let mut ctx_before = 0;
-        let mut j = i;
-        while j > 0 && ctx_before < context && lines[j - 1].r#type == LineType::Context {
-            j -= 1;
-            ctx_before += 1;
+        let start = i.saturating_sub(context);
+        let end = (i + 1).saturating_add(context).min(lines.len());
+        if let Some(last) = windows.last_mut()
+            && start <= last.end
+        {
+            last.end = end;
+        } else {
+            windows.push(start..end);
         }
-        let hunk_start = j;
-
-        // Scan forward through the change group, including up to `context`
-        // context lines after the last change.
-        let mut k = i;
-        let mut ctx_after = 0;
-        let mut last_change = i;
-        while k < n {
-            if lines[k].r#type != LineType::Context {
-                last_change = k;
-                ctx_after = 0;
-            } else {
-                ctx_after += 1;
-                if ctx_after > context {
-                    break;
-                }
-            }
-            k += 1;
-        }
-        let hunk_end = k.min(last_change + 1 + context);
-
-        let hunk_lines = &lines[hunk_start..hunk_end];
-        hunks.push(build_hunk(hunk_lines));
-
-        i = hunk_end;
+    }
+    let mut hunks = Vec::with_capacity(windows.len());
+    let (mut previous_end, mut old_pos, mut new_pos) = (0, 0, 0);
+    for window in windows {
+        let gap = window.start - previous_end;
+        previous_end = window.end;
+        old_pos += gap;
+        new_pos += gap;
+        let hunk = build_hunk(&lines[window], old_pos, new_pos);
+        old_pos += hunk.old_lines;
+        new_pos += hunk.new_lines;
+        hunks.push(hunk);
     }
 
     let added_lines = lines.iter().filter(|l| l.r#type == LineType::Add).count();
@@ -789,9 +778,7 @@ pub fn ops_to_file_diff(
     }
 }
 
-fn build_hunk(lines: &[DiffLine]) -> Hunk {
-    let old_start = lines.iter().find_map(|l| l.old_lineno).unwrap_or(0);
-    let new_start = lines.iter().find_map(|l| l.new_lineno).unwrap_or(0);
+fn build_hunk(lines: &[DiffLine], old_pos: usize, new_pos: usize) -> Hunk {
     let old_lines = lines
         .iter()
         .filter(|l| matches!(l.r#type, LineType::Context | LineType::Delete))
@@ -802,9 +789,9 @@ fn build_hunk(lines: &[DiffLine]) -> Hunk {
         .count();
 
     Hunk {
-        old_start,
+        old_start: old_pos + usize::from(old_lines != 0),
         old_lines,
-        new_start,
+        new_start: new_pos + usize::from(new_lines != 0),
         new_lines,
         lines: lines.to_vec(),
     }

@@ -57,16 +57,21 @@ fn query(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("blast_radius_1k_impacted", |b| {
-        let options = BlastRadiusOptions {
-            max_depth: 32,
-            max_nodes: 1_000,
-            include_structural: false,
-        };
+    let impact = BlastRadiusOptions {
+        max_depth: 32,
+        max_nodes: 1_000,
+        include_structural: false,
+    };
+    let report = query.blast_radius("fn_499_9", impact.clone()).unwrap();
+    assert_eq!(
+        report.direct_callers.len() + report.transitive_dependents.len(),
+        424
+    );
+    group.bench_function("blast_radius_424_impacted", |b| {
         b.iter(|| {
             black_box(
                 query
-                    .blast_radius("fn_499_9", options.clone())
+                    .blast_radius("fn_499_9", impact.clone())
                     .expect("blast radius"),
             )
         });

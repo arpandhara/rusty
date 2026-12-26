@@ -9,6 +9,13 @@ use super::SymbolRef;
 /// re-run with a qualified name or `--pick`.
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum QueryError {
+    /// A partial search cannot prove absence of a symbol or a path.
+    #[error("query budget exhausted: {0}")]
+    BudgetExceeded(&'static str),
+
+    #[error("query cancelled")]
+    Cancelled,
+
     /// No node matched the query.
     #[error("no symbol matched '{query}'")]
     UnknownSymbol {

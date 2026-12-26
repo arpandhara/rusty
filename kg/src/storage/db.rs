@@ -22,8 +22,8 @@ use crate::model::{CodeEdge, CodeEntityNode, EdgeKind, SymbolUri};
 use super::error::StorageError;
 use super::schema::{
     self, FileIndex, META_LAST_COMMIT, META_REPO_NAME, META_SCHEMA_VERSION, STORAGE_SCHEMA_VERSION,
-    TABLE_EDGES, TABLE_EDGE_FILES, TABLE_EDGE_ORDER, TABLE_EDGE_SOURCES, TABLE_EDGE_TARGETS,
-    TABLE_FILE_INDEX, TABLE_META, TABLE_NODE_EDGES, TABLE_NODES, TABLE_NODE_NAMES,
+    TABLE_EDGE_FILES, TABLE_EDGE_ORDER, TABLE_EDGE_SOURCES, TABLE_EDGE_TARGETS, TABLE_EDGES,
+    TABLE_FILE_INDEX, TABLE_META, TABLE_NODE_EDGES, TABLE_NODE_NAMES, TABLE_NODES,
 };
 use super::transaction::{WriteBatch, WriteReport};
 
@@ -74,6 +74,7 @@ impl EncodingStats {
 /// on [`GraphStore::write_batch`] without corrupting the store.
 pub struct GraphStore {
     db: Database,
+    readonly: bool,
 }
 
 impl fmt::Debug for GraphStore {
@@ -152,7 +153,10 @@ impl GraphStore {
                 migrate(&transaction, found)?;
                 stamp_version(&transaction)?;
                 transaction.commit()?;
-                return Ok(Self { db });
+                return Ok(Self {
+                    db,
+                    readonly: false,
+                });
             }
             _ => {}
         }
@@ -161,12 +165,15 @@ impl GraphStore {
         create_tables(&transaction)?;
         stamp_version(&transaction)?;
         transaction.commit()?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            readonly: false,
+        })
     }
 
     /// Open an existing database without creating, migrating, or stamping it.
     ///
-    /// Uses `Database::open` and read transactions only. Returns
+    /// Uses a private redb view and read transactions only. Returns
     /// `StorageError::NotFound` when the file is absent,
     /// `StorageError::SchemaTooNew` when the store is newer than this binary,
     /// and `StorageError::SchemaTooOld` when it needs a writer-run migration.
@@ -191,7 +198,15 @@ impl GraphStore {
             });
         }
 
-        let db = Database::open(path)?;
+        // redb 2 asserts internal layout invariants on some truncated
+        // headers. Keep those failures on the same diagnostic path as other
+        // unreadable stores, including when inspecting an old generation.
+        let db = std::panic::catch_unwind(|| -> Result<_, StorageError> {
+            Ok(Database::builder().create_with_backend(super::reader::Reader::open(path)?)?)
+        })
+        .map_err(|_| {
+            StorageError::Integrity(format!("invalid database layout at {}", path.display()))
+        })??;
 
         // Verify the base tables exist before reading metadata/version. Newer
         // secondary-index tables are checked after version compatibility so an
@@ -271,7 +286,14 @@ impl GraphStore {
             let _ = transaction.open_table(TABLE_NODE_NAMES)?;
         }
 
-        Ok(Self { db })
+        Ok(Self { db, readonly: true })
+    }
+
+    pub(crate) fn require_writer(&self) -> Result<(), StorageError> {
+        if self.readonly {
+            return Err(StorageError::ReadOnly);
+        }
+        Ok(())
     }
 
     /// Read the physical schema version recorded in the store.
@@ -355,6 +377,7 @@ impl GraphStore {
     /// checked against the post-write node set, and any failure aborts the whole
     /// batch.
     pub fn write_batch(&self, batch: &WriteBatch) -> Result<WriteReport, StorageError> {
+        self.require_writer()?;
         super::transaction::apply(&self.db, batch)
     }
 
@@ -403,11 +426,19 @@ impl GraphStore {
     /// Read all nodes matching an unqualified symbol name using the persistent
     /// name index. Results are sorted by canonical URI.
     pub fn nodes_by_name(&self, name: &str) -> Result<Vec<CodeEntityNode>, StorageError> {
+        self.nodes_by_name_limit(name, usize::MAX)
+    }
+
+    pub(crate) fn nodes_by_name_limit(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Vec<CodeEntityNode>, StorageError> {
         let transaction = self.db.begin_read()?;
         let names = transaction.open_table(TABLE_NODE_NAMES)?;
         let nodes = transaction.open_table(TABLE_NODES)?;
         let mut uris = Vec::new();
-        for entry in names.range((name, "")..)? {
+        for entry in names.range((name, "")..)?.take(limit) {
             let (key, _) = entry?;
             let (indexed_name, uri) = key.value();
             if indexed_name != name {
@@ -443,12 +474,12 @@ impl GraphStore {
 
     /// Edges whose canonical source URI is `source`, ordered by edge key.
     pub fn edges_from_source(&self, source: &SymbolUri) -> Result<Vec<CodeEdge>, StorageError> {
-        self.edge_index_lookup(TABLE_EDGE_SOURCES, source.as_str())
+        self.adjacent_edges(source, false, usize::MAX)
     }
 
     /// Edges whose canonical target URI is `target`, ordered by edge key.
     pub fn edges_into_target(&self, target: &SymbolUri) -> Result<Vec<CodeEdge>, StorageError> {
-        self.edge_index_lookup(TABLE_EDGE_TARGETS, target.as_str())
+        self.adjacent_edges(target, true, usize::MAX)
     }
 
     /// Edges with at least one endpoint in `file_path`, deduplicated and
@@ -478,16 +509,23 @@ impl GraphStore {
         Ok(result)
     }
 
-    fn edge_index_lookup(
+    pub(crate) fn adjacent_edges(
         &self,
-        definition: redb::TableDefinition<(&str, &str), ()>,
-        uri: &str,
+        node: &SymbolUri,
+        incoming: bool,
+        limit: usize,
     ) -> Result<Vec<CodeEdge>, StorageError> {
+        let definition = if incoming {
+            TABLE_EDGE_TARGETS
+        } else {
+            TABLE_EDGE_SOURCES
+        };
+        let uri = node.as_str();
         let transaction = self.db.begin_read()?;
         let index = transaction.open_table(definition)?;
         let edges = transaction.open_table(TABLE_EDGES)?;
         let mut keys = Vec::new();
-        for entry in index.range((uri, "")..)? {
+        for entry in index.range((uri, "")..)?.take(limit) {
             let (key, _) = entry?;
             let (indexed_uri, edge_key) = key.value();
             if indexed_uri != uri {
@@ -576,14 +614,22 @@ impl GraphStore {
 
     /// Read all nodes for one file, ordered by canonical URI.
     pub fn nodes_for_file(&self, file_path: &str) -> Result<Vec<CodeEntityNode>, StorageError> {
+        self.nodes_for_file_limit(file_path, usize::MAX)
+    }
+
+    pub(crate) fn nodes_for_file_limit(
+        &self,
+        file_path: &str,
+        limit: usize,
+    ) -> Result<Vec<CodeEntityNode>, StorageError> {
         let transaction = self.db.begin_read()?;
         let Some(index) = read_file_index(&transaction, file_path)? else {
             return Ok(Vec::new());
         };
 
         let table = transaction.open_table(TABLE_NODES)?;
-        let mut nodes = Vec::with_capacity(index.len());
-        for uri in index.nodes() {
+        let mut nodes = Vec::with_capacity(index.len().min(limit));
+        for uri in index.nodes().iter().take(limit) {
             match table.get(uri.as_str())? {
                 Some(value) => nodes.push(schema::decode_node(value.value())?),
                 None => {
@@ -710,6 +756,72 @@ impl GraphStore {
         Ok(stats)
     }
 
+    /// Actual indexed paths, including legacy or damaged entries that still
+    /// have nodes but lack a hash. An empty hash never matches a target blob.
+    pub fn file_manifest(&self) -> Result<BTreeMap<String, String>, StorageError> {
+        let tx = self.db.begin_read()?;
+        let files = tx.open_table(TABLE_FILE_INDEX)?;
+        let meta = tx.open_table(TABLE_META)?;
+        let mut result = BTreeMap::new();
+        for row in files.iter()? {
+            let (path, _) = row?;
+            let key = crate::file_hash_key(path.value());
+            let value = meta.get(key.as_str())?;
+            let hash = value
+                .as_ref()
+                .map(|v| {
+                    std::str::from_utf8(v.value()).map_err(|error| StorageError::CorruptMetadata {
+                        key,
+                        reason: error.to_string(),
+                    })
+                })
+                .transpose()?
+                .unwrap_or_default();
+            result.insert(path.value().to_owned(), hash.to_owned());
+        }
+        Ok(result)
+    }
+
+    /// Pre-resolution-facts stores need a one-time replay from the intended
+    /// snapshot even where the old content hash still matches.
+    pub fn replayable_manifest(&self) -> Result<BTreeMap<String, String>, StorageError> {
+        let mut manifest = self.file_manifest()?;
+        let tx = self.db.begin_read()?;
+        let meta = tx.open_table(TABLE_META)?;
+        for (path, hash) in &mut manifest {
+            if meta
+                .get(format!("resolution_v1:{path}").as_str())?
+                .is_none()
+            {
+                hash.clear();
+            }
+        }
+        Ok(manifest)
+    }
+
+    pub(crate) fn meta_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, String>, StorageError> {
+        let tx = self.db.begin_read()?;
+        let meta = tx.open_table(TABLE_META)?;
+        let mut values = BTreeMap::new();
+        for row in meta.range(prefix..)? {
+            let (key, value) = row?;
+            let Some(path) = key.value().strip_prefix(prefix) else {
+                break;
+            };
+            let text = std::str::from_utf8(value.value()).map_err(|error| {
+                StorageError::CorruptMetadata {
+                    key: key.value().to_owned(),
+                    reason: error.to_string(),
+                }
+            })?;
+            values.insert(path.to_owned(), text.to_owned());
+        }
+        Ok(values)
+    }
+
     /// Read a UTF-8 metadata value.
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StorageError> {
         let transaction = self.db.begin_read()?;
@@ -727,6 +839,7 @@ impl GraphStore {
 
     /// Set a UTF-8 metadata value in its own immediate transaction.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        self.require_writer()?;
         let mut transaction = self.db.begin_write()?;
         transaction.set_durability(redb::Durability::Immediate);
         {
@@ -775,6 +888,7 @@ impl GraphStore {
     /// Returns `true` when compaction changed the file. Compaction requires an
     /// exclusive `&mut self` because redb rewrites the backing file.
     pub fn compact(&mut self) -> Result<bool, StorageError> {
+        self.require_writer()?;
         self.db.compact().map_err(StorageError::from)
     }
 
@@ -917,7 +1031,12 @@ impl GraphStore {
             )));
         }
 
-        verify_pair_index(&transaction, TABLE_NODE_NAMES, "node name", &expected_node_names)?;
+        verify_pair_index(
+            &transaction,
+            TABLE_NODE_NAMES,
+            "node name",
+            &expected_node_names,
+        )?;
         verify_pair_index(
             &transaction,
             TABLE_NODE_EDGES,
@@ -937,7 +1056,12 @@ impl GraphStore {
             &expected_targets,
         )?;
         verify_pair_index(&transaction, TABLE_EDGE_FILES, "edge file", &expected_files)?;
-        verify_string_index(&transaction, TABLE_EDGE_ORDER, "edge order", &expected_order)?;
+        verify_string_index(
+            &transaction,
+            TABLE_EDGE_ORDER,
+            "edge order",
+            &expected_order,
+        )?;
 
         Ok(StoreReport {
             nodes: node_count,
@@ -1820,17 +1944,17 @@ mod tests {
         let migrated = GraphStore::open(directory.path().join("graph.redb")).unwrap();
         assert_eq!(migrated.schema_version().unwrap(), STORAGE_SCHEMA_VERSION);
         assert_eq!(migrated.verify().unwrap().edges, 2);
-        assert_eq!(migrated.edges_from_source(alpha.uri()).unwrap(), vec![calls.clone()]);
-        assert_eq!(migrated.edges_from_source(beta.uri()).unwrap(), vec![imports.clone()]);
         assert_eq!(
-            migrated.edges_into_target(gamma.uri()).unwrap().len(),
-            2
+            migrated.edges_from_source(alpha.uri()).unwrap(),
+            vec![calls.clone()]
         );
+        assert_eq!(
+            migrated.edges_from_source(beta.uri()).unwrap(),
+            vec![imports.clone()]
+        );
+        assert_eq!(migrated.edges_into_target(gamma.uri()).unwrap().len(), 2);
         assert_eq!(migrated.edges_touching_file("src/a.rs").unwrap().len(), 2);
-        assert_eq!(
-            migrated.nodes_by_name("alpha").unwrap(),
-            vec![alpha]
-        );
+        assert_eq!(migrated.nodes_by_name("alpha").unwrap(), vec![alpha]);
         assert_eq!(migrated.nodes_by_name("gamma").unwrap(), vec![gamma]);
     }
 
@@ -1941,8 +2065,13 @@ mod tests {
     fn test_node_replacement_and_removal_clean_name_index() {
         let (_directory, store) = store();
         let original = node("src/a.rs", "alpha", NodeKind::Function);
-        store.save_batch(std::slice::from_ref(&original), &[]).unwrap();
-        assert_eq!(store.nodes_by_name("alpha").unwrap(), vec![original.clone()]);
+        store
+            .save_batch(std::slice::from_ref(&original), &[])
+            .unwrap();
+        assert_eq!(
+            store.nodes_by_name("alpha").unwrap(),
+            vec![original.clone()]
+        );
 
         let updated = original.clone().with_signature("fn alpha(x: u32)");
         store

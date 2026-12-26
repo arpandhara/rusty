@@ -416,8 +416,8 @@ fn main() -> anyhow::Result<()> {
                     manifest.schema_version
                 );
                 if stats {
-                    let engine = Engine::open_with_config(&path, engine_config(Some(&store_dir)))?;
-                    print_stats(&engine);
+                    let engine = Engine::open_readonly(&path, engine_config(Some(&store_dir)))?;
+                    print_stats(&engine)?;
                 }
             }
         },
@@ -499,6 +499,9 @@ fn main() -> anyhow::Result<()> {
         } => {
             let vcs: VcsKind = vcs.parse().context("invalid --vcs value")?;
             let event: HookEvent = event.parse().context("invalid --event value")?;
+            if vcs == VcsKind::Rusty && commit.is_some() {
+                anyhow::bail!("use `rusty graph hook --commit <hash>` to index a Rusty commit");
+            }
             init_kg_repository_with_store(&path, Some(&store_dir))?;
             let mut engine = Engine::open_with_config(&path, engine_config(Some(&store_dir)))?;
 
@@ -527,6 +530,9 @@ fn main() -> anyhow::Result<()> {
             );
             if let Some(commit) = &report.commit {
                 println!("Last indexed commit: {commit}");
+            }
+            if !report.failures.is_empty() {
+                anyhow::bail!("{} hook file(s) failed to update", report.failures.len());
             }
         }
         Commands::Query { command } => {
@@ -594,22 +600,26 @@ fn run_export_command(
         Err(code) => return Ok(code),
     };
 
-    let report = engine.query().export(ExportOptions {
+    let options = ExportOptions {
         edge_kinds,
         max_nodes: max_nodes.unwrap_or(usize::MAX),
         max_edges: max_edges.unwrap_or(usize::MAX),
-    });
+    };
 
-    print_query_output(
-        QueryOutput::Export(&report),
+    use std::io::Write;
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    engine.export_to_writer(
+        &options,
         format.map(Into::into).unwrap_or(OutputFormat::Json),
-        RenderOptions {
+        &RenderOptions {
             // An export is explicitly unbounded; do not cut it at the
             // interactive 64 KiB render budget.
             max_bytes: usize::MAX,
             ..Default::default()
         },
-    );
+        &mut stdout,
+    )?;
+    stdout.flush()?;
     Ok(0)
 }
 
@@ -785,7 +795,7 @@ fn open_query_engine(path: &Path, store_dir: &Path) -> std::result::Result<Engin
             Err(1)
         }
         Ok(StatusOutcome::Active { .. }) => {
-            Engine::open_with_config(path, engine_config(Some(store_dir))).map_err(|error| {
+            Engine::open_readonly(path, engine_config(Some(store_dir))).map_err(|error| {
                 eprintln!("error: {error}");
                 2
             })
@@ -847,10 +857,8 @@ fn report_query_error(error: QueryError) -> i32 {
     1
 }
 
-fn print_stats(engine: &Engine) {
-    let stats = engine
-        .stats()
-        .unwrap_or_else(|_| engine.graph().stats().clone());
+fn print_stats(engine: &Engine) -> Result<()> {
+    let stats = engine.stats()?;
     println!(
         "Graph at {}: {} nodes, {} edges, {} files",
         engine.store_path().display(),
@@ -868,6 +876,7 @@ fn print_stats(engine: &Engine) {
     for (kind, count) in edge_kinds {
         println!("  edge {kind}: {count}");
     }
+    Ok(())
 }
 
 #[cfg(test)]

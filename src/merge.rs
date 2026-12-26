@@ -10,6 +10,8 @@ use crate::index::Index;
 use crate::objects;
 use crate::path_check::safe_join;
 use crate::repository::get_head_commit;
+use crate::state::transaction::Transaction;
+use crate::state::worktree::check_destinations;
 use crate::tree::load_tree_files;
 
 // ============================================================================
@@ -50,27 +52,33 @@ pub struct MergeState {
 
 impl MergeState {
     pub fn load(repo_path: &Path) -> Result<Option<Self>> {
-        let state_path = repo_path.join("MERGE_STATE");
+        let state_path = safe_join(repo_path, "MERGE_STATE")?;
 
-        if !state_path.exists() {
+        if !state_path.try_exists()? {
             return Ok(None);
         }
 
         let data = fs::read_to_string(&state_path)?;
         let state: MergeState = serde_json::from_str(&data).context("Invalid MERGE_STATE file")?;
+        crate::path_check::validate_object_hash(&state.merge_head)?;
+        for conflict in &state.conflicts {
+            crate::path_check::validate_worktree_path(&conflict.path)?;
+        }
 
         Ok(Some(state))
     }
 
+    #[cfg(test)]
     pub fn save(&self, repo_path: &Path) -> Result<()> {
         let state_path = repo_path.join("MERGE_STATE");
         let data = serde_json::to_string_pretty(self)?;
 
-        fs::write(&state_path, data)?;
+        crate::state::index::write_bytes_atomic(&state_path, data.as_bytes())?;
 
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn remove(repo_path: &Path) -> Result<()> {
         let state_path = repo_path.join("MERGE_STATE");
 
@@ -108,19 +116,16 @@ pub fn is_merge_in_progress(repo_path: &Path) -> bool {
 }
 
 pub fn read_merge_head(repo_path: &Path) -> Result<Option<String>> {
-    let merge_head_path = repo_path.join("MERGE_HEAD");
+    let merge_head_path = safe_join(repo_path, "MERGE_HEAD")?;
 
-    if !merge_head_path.exists() {
+    if !merge_head_path.try_exists()? {
         return Ok(None);
     }
 
     let hash = fs::read_to_string(&merge_head_path)?.trim().to_string();
 
-    if hash.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(hash))
-    }
+    crate::path_check::validate_object_hash(&hash)?;
+    Ok(Some(hash))
 }
 
 // ============================================================================
@@ -128,6 +133,16 @@ pub fn read_merge_head(repo_path: &Path) -> Result<Option<String>> {
 // ============================================================================
 
 pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Result<()> {
+    let lock = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Normal)?;
+    merge_locked(repo_path, target, allow_missing_graph, &lock)
+}
+
+pub(crate) fn merge_locked(
+    repo_path: &Path,
+    target: &str,
+    allow_missing_graph: bool,
+    _lock: &crate::state::lock::RepoLock,
+) -> Result<()> {
     // ------------------------------------------------------------
     // 0. Block if another merge is in progress
     // ------------------------------------------------------------
@@ -143,7 +158,7 @@ pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Resul
     // 1. Make sure HEAD is attached
     // ------------------------------------------------------------
 
-    let head_path = repo_path.join("HEAD");
+    let head_path = safe_join(repo_path, "HEAD")?;
     let head_content = fs::read_to_string(&head_path)?;
     let head_content = head_content.trim();
 
@@ -152,7 +167,8 @@ pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Resul
         .context("Cannot merge while HEAD is detached")?
         .trim();
 
-    let current_branch_path = repo_path.join(branch_ref);
+    crate::state::refs::validate_branch_ref(branch_ref)?;
+    let current_branch_path = safe_join(repo_path, branch_ref)?;
 
     if !current_branch_path.exists() {
         anyhow::bail!("Current branch has no commits");
@@ -214,19 +230,12 @@ pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Resul
 
         let target_files = load_tree_files(repo_path, &target_commit.tree)?;
 
-        check_untracked_overwrites(repo_path, &target_files)?;
+        check_destinations(repo_path, target_files.keys())?;
 
-        apply_tree(repo_path, &target_files)?;
-
-        let mut index = Index::new();
-
-        for (path, blob_hash) in &target_files {
-            index.add(path.clone(), blob_hash.clone());
-        }
-
-        index.save(repo_path)?;
-
-        fs::write(&current_branch_path, &target_hash)?;
+        let mut tx = Transaction::new(repo_path, "merge fast-forward");
+        tx.tree(&target_files)?;
+        tx.metadata(branch_ref, &target_hash);
+        tx.commit()?;
 
         // A fast-forward has no two-sided semantic conflict, so only the
         // post-apply sync runs. The branch ref already names the target, so
@@ -282,61 +291,38 @@ pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Resul
     // 10. Prevent untracked files from being overwritten
     // ------------------------------------------------------------
 
-    let mut all_paths_to_write: BTreeMap<String, String> = plan.files.clone();
-
-    for conflict in &plan.conflicts {
-        if let Some(ours_hash) = ours_files.get(&conflict.path) {
-            all_paths_to_write.insert(conflict.path.clone(), ours_hash.clone());
-        }
+    check_destinations(
+        repo_path,
+        plan.files
+            .keys()
+            .chain(plan.conflicts.iter().map(|c| &c.path)),
+    )?;
+    for hash in plan
+        .files
+        .values()
+        .chain(plan.conflicts.iter().flat_map(|c| {
+            [ours_files.get(&c.path), theirs_files.get(&c.path)]
+                .into_iter()
+                .flatten()
+        }))
+    {
+        objects::verify(repo_path, "blobs", hash)?;
     }
 
-    check_untracked_overwrites(repo_path, &all_paths_to_write)?;
-
-    // ------------------------------------------------------------
-    // 11. Write MERGE_HEAD
-    // ------------------------------------------------------------
-
-    let merge_head_path = repo_path.join("MERGE_HEAD");
-    fs::write(&merge_head_path, &target_hash)?;
-
-    // ------------------------------------------------------------
-    // 12. Apply clean results
-    // ------------------------------------------------------------
-
-    let repo_root = repo_path
-        .parent()
-        .context("Invalid repository path")?
-        .canonicalize()?;
-
+    let mut tx = Transaction::new(repo_path, "merge");
+    tx.metadata("MERGE_HEAD", &target_hash);
     let conflict_paths: HashSet<String> = plan.conflicts.iter().map(|c| c.path.clone()).collect();
 
     // Remove files deleted by merge.
     for path in ours_files.keys() {
         if !plan.files.contains_key(path) && !conflict_paths.contains(path) {
-            let full_path = safe_join(&repo_root, path)?;
-
-            if full_path.exists() {
-                fs::remove_file(&full_path)?;
-            }
+            tx.file(path, None);
         }
     }
 
     // Write clean merged files.
     for (path, blob_hash) in &plan.files {
-        let full_path = safe_join(&repo_root, path)?;
-
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let blob_path = repo_path.join("objects").join("blobs").join(blob_hash);
-
-        if !blob_path.exists() {
-            anyhow::bail!("Blob object not found: {}", blob_hash);
-        }
-
-        let data = fs::read(&blob_path)?;
-        fs::write(&full_path, data)?;
+        tx.file(path, Some(blob_hash));
     }
 
     // ------------------------------------------------------------
@@ -345,70 +331,24 @@ pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Resul
 
     for conflict in &plan.conflicts {
         let path = &conflict.path;
-        let full_path = safe_join(&repo_root, path)?;
-
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         match conflict.kind {
             MergeConflictKind::ModifyDelete => {
-                if let Some(ours_hash) = ours_files.get(path) {
-                    let blob_path = repo_path.join("objects").join("blobs").join(ours_hash);
-
-                    if blob_path.exists() {
-                        let data = fs::read(&blob_path)?;
-                        fs::write(&full_path, data)?;
-                    }
-                }
-
+                // The clean working file is already ours.
                 println!("CONFLICT (modify/delete): {}", path);
             }
 
             MergeConflictKind::DeleteModify => {
-                if let Some(theirs_hash) = theirs_files.get(path) {
-                    let blob_path = repo_path.join("objects").join("blobs").join(theirs_hash);
-
-                    if blob_path.exists() {
-                        let data = fs::read(&blob_path)?;
-                        fs::write(&full_path, data)?;
-                    }
-                }
+                tx.file(path, Some(&theirs_files[path]));
 
                 println!("CONFLICT (delete/modify): {}", path);
             }
 
             MergeConflictKind::BothModified | MergeConflictKind::AddAdd => {
-                let ours_hash = ours_files.get(path);
-                let theirs_hash = theirs_files.get(path);
-
-                let ours_bytes = if let Some(h) = ours_hash {
-                    let bp = repo_path.join("objects").join("blobs").join(h);
-
-                    if bp.exists() {
-                        fs::read(&bp)?
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-
-                let theirs_bytes = if let Some(h) = theirs_hash {
-                    let bp = repo_path.join("objects").join("blobs").join(h);
-
-                    if bp.exists() {
-                        fs::read(&bp)?
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
+                let ours_bytes = crate::state::worktree::read_blob(repo_path, &ours_files[path])?;
+                let theirs_bytes =
+                    crate::state::worktree::read_blob(repo_path, &theirs_files[path])?;
 
                 if is_binary(&ours_bytes) || is_binary(&theirs_bytes) {
-                    fs::write(&full_path, &ours_bytes)?;
-
                     println!("CONFLICT (binary): {}", path);
                 } else {
                     let ours_str = String::from_utf8_lossy(&ours_bytes);
@@ -420,7 +360,7 @@ pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Resul
                         ours_str, theirs_str
                     );
 
-                    fs::write(&full_path, conflict_content.as_bytes())?;
+                    tx.bytes(path, conflict_content.into_bytes());
 
                     println!("CONFLICT (content): {}", path);
                 }
@@ -439,12 +379,16 @@ pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Resul
     }
 
     for conflict in &plan.conflicts {
-        if let Some(ours_hash) = ours_files.get(&conflict.path) {
-            index.add(conflict.path.clone(), ours_hash.clone());
-        }
+        // Keep the file under version control until explicit resolution, even
+        // if only the incoming side has it. Abort must restore its absence.
+        let hash = ours_files
+            .get(&conflict.path)
+            .or_else(|| theirs_files.get(&conflict.path))
+            .context("Missing conflict blob")?;
+        index.add(conflict.path.clone(), hash.clone());
     }
 
-    index.save(repo_path)?;
+    tx.index(&index)?;
 
     // ------------------------------------------------------------
     // 15. Write MERGE_STATE
@@ -455,7 +399,8 @@ pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Resul
         conflicts: plan.conflicts.clone(),
     };
 
-    state.save(repo_path)?;
+    tx.json("MERGE_STATE", &state)?;
+    tx.commit()?;
 
     // ------------------------------------------------------------
     // 15.5. Sync the graph to the merged working tree
@@ -497,6 +442,7 @@ pub fn merge(repo_path: &Path, target: &str, allow_missing_graph: bool) -> Resul
 // ============================================================================
 
 pub fn merge_abort(repo_path: &Path) -> Result<()> {
+    let _lock = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::MergeAbort)?;
     if !is_merge_in_progress(repo_path) {
         println!("No merge in progress.");
         return Ok(());
@@ -510,23 +456,12 @@ pub fn merge_abort(repo_path: &Path) -> Result<()> {
 
     let head_files = load_tree_files(repo_path, &current_commit.tree)?;
 
-    restore_working_tree(repo_path, &head_files)?;
-
-    let mut index = Index::new();
-
-    for (path, blob_hash) in &head_files {
-        index.add(path.clone(), blob_hash.clone());
-    }
-
-    index.save(repo_path)?;
-
-    let merge_head_path = repo_path.join("MERGE_HEAD");
-
-    if merge_head_path.exists() {
-        fs::remove_file(&merge_head_path)?;
-    }
-
-    MergeState::remove(repo_path)?;
+    check_destinations(repo_path, head_files.keys())?;
+    let mut tx = Transaction::new(repo_path, "merge abort");
+    tx.tree(&head_files)?;
+    tx.remove("MERGE_HEAD");
+    tx.remove("MERGE_STATE");
+    tx.commit()?;
 
     // The cursor cannot describe the aborted working tree reliably, so rebuild
     // from the restored tree. A graph failure must never fail the abort.
@@ -615,103 +550,11 @@ fn classify_conflict(
 }
 
 // ============================================================================
-// RESTORE WORKING TREE
-// ============================================================================
-
-fn restore_working_tree(repo_path: &Path, files: &BTreeMap<String, String>) -> Result<()> {
-    let repo_root = repo_path
-        .parent()
-        .context("Invalid repository path")?
-        .canonicalize()?;
-
-    let current_index = Index::load(repo_path)?;
-
-    for path in current_index.entries.keys() {
-        if !files.contains_key(path) {
-            let file_path = safe_join(&repo_root, path)?;
-
-            if file_path.exists() {
-                fs::remove_file(&file_path)?;
-            }
-        }
-    }
-
-    for (path, blob_hash) in files {
-        let file_path = safe_join(&repo_root, path)?;
-
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let blob_path = repo_path.join("objects").join("blobs").join(blob_hash);
-
-        if !blob_path.exists() {
-            anyhow::bail!("Missing blob object {}", blob_hash);
-        }
-
-        let data = fs::read(&blob_path)?;
-        fs::write(&file_path, data)?;
-    }
-
-    Ok(())
-}
-
-// ============================================================================
 // TARGET RESOLUTION
 // ============================================================================
 
 fn resolve_target(repo_path: &Path, target: &str) -> Result<String> {
-    // Direct commit hash.
-    let commit_path = repo_path.join("objects").join("commits").join(target);
-
-    if commit_path.exists() {
-        return Ok(target.to_string());
-    }
-
-    // Remote-tracking branch: origin/main
-    if let Some(rest) = target.strip_prefix("origin/") {
-        let remote_ref = repo_path
-            .join("refs")
-            .join("remotes")
-            .join("origin")
-            .join(rest);
-
-        if remote_ref.exists() {
-            let hash = fs::read_to_string(remote_ref)?.trim().to_string();
-
-            if !hash.is_empty() {
-                return Ok(hash);
-            }
-        }
-
-        anyhow::bail!("Remote branch not found: {}", target);
-    }
-
-    // Local branch.
-    let branch_ref = repo_path.join("refs").join("heads").join(target);
-
-    if branch_ref.exists() {
-        let hash = fs::read_to_string(&branch_ref)?.trim().to_string();
-
-        if !hash.is_empty() {
-            return Ok(hash);
-        }
-
-        anyhow::bail!("Branch '{}' has no commits", target);
-    }
-
-    // Full ref.
-    let full_ref = repo_path.join(target);
-
-    if full_ref.exists() {
-        let hash = fs::read_to_string(full_ref)?.trim().to_string();
-
-        if !hash.is_empty() {
-            return Ok(hash);
-        }
-    }
-
-    anyhow::bail!("Merge target '{}' not found", target);
+    Ok(crate::state::revision::resolve_revision(repo_path, target)?.commit_id)
 }
 
 // ============================================================================
@@ -723,20 +566,31 @@ pub(crate) fn find_common_ancestor(
     ours: &str,
     theirs: &str,
 ) -> Result<Option<String>> {
-    let ours_ancestors = collect_ancestors(repo_path, ours)?;
-    let theirs_ancestors = collect_ancestors(repo_path, theirs)?;
-
-    for hash in ours_ancestors {
-        if theirs_ancestors.contains(&hash) {
-            return Ok(Some(hash));
+    let left = collect_ancestors(repo_path, ours)?;
+    let common: HashSet<_> = collect_ancestors(repo_path, theirs)?
+        .into_iter()
+        .filter(|id| left.contains(id))
+        .collect();
+    // Common ancestors are closed under parent edges. Each non-maximal
+    // ancestor is a direct parent of at least one other common ancestor.
+    let mut best = common.clone();
+    for hash in &common {
+        for parent in get_commit(repo_path, hash)?.parents {
+            best.remove(&parent);
         }
     }
-
-    Ok(None)
+    if best.len() > 1 {
+        let mut bases: Vec<_> = best.into_iter().collect();
+        bases.sort();
+        anyhow::bail!(
+            "Multiple best merge bases (criss-cross history): {}. Refusing to choose an arbitrary base.",
+            bases.join(", ")
+        );
+    }
+    Ok(best.into_iter().next())
 }
 
-fn collect_ancestors(repo_path: &Path, start: &str) -> Result<Vec<String>> {
-    let mut result = Vec::new();
+fn collect_ancestors(repo_path: &Path, start: &str) -> Result<HashSet<String>> {
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
 
@@ -747,8 +601,6 @@ fn collect_ancestors(repo_path: &Path, start: &str) -> Result<Vec<String>> {
             continue;
         }
 
-        result.push(hash.clone());
-
         let commit = get_commit(repo_path, &hash)?;
 
         for parent in commit.parents {
@@ -756,7 +608,7 @@ fn collect_ancestors(repo_path: &Path, start: &str) -> Result<Vec<String>> {
         }
     }
 
-    Ok(result)
+    Ok(visited)
 }
 
 // ============================================================================
@@ -770,7 +622,7 @@ pub(crate) fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) ->
 
     let ancestors = collect_ancestors(repo_path, descendant)?;
 
-    Ok(ancestors.iter().any(|hash| hash == ancestor))
+    Ok(ancestors.contains(ancestor))
 }
 
 // ============================================================================
@@ -802,7 +654,7 @@ fn ensure_clean_working_tree(repo_path: &Path, current_hash: &str) -> Result<()>
         .canonicalize()?;
 
     for (path, expected_hash) in &head_files {
-        let full_path = repo_root.join(path);
+        let full_path = safe_join(&repo_root, path)?;
 
         if !full_path.exists() {
             anyhow::bail!(
@@ -831,112 +683,13 @@ fn ensure_clean_working_tree(repo_path: &Path, current_hash: &str) -> Result<()>
 }
 
 // ============================================================================
-// UNTRACKED OVERWRITE CHECK
-// ============================================================================
-
-fn check_untracked_overwrites(
-    repo_path: &Path,
-    target_files: &BTreeMap<String, String>,
-) -> Result<()> {
-    let repo_root = repo_path
-        .parent()
-        .context("Invalid repository path")?
-        .canonicalize()?;
-
-    let index = Index::load(repo_path)?;
-
-    let head_files = match get_head_commit(repo_path)? {
-        Some(current_hash) => {
-            let commit = get_commit(repo_path, &current_hash)?;
-
-            load_tree_files(repo_path, &commit.tree)?
-        }
-
-        None => BTreeMap::new(),
-    };
-
-    for path in target_files.keys() {
-        if head_files.contains_key(path) {
-            continue;
-        }
-
-        if index.contains(path) {
-            continue;
-        }
-
-        let full_path = repo_root.join(path);
-
-        if full_path.exists() {
-            anyhow::bail!(
-                "Cannot merge: untracked file '{}' would be overwritten.",
-                path
-            );
-        }
-    }
-
-    Ok(())
-}
-
-// ============================================================================
-// APPLY TREE
-// ============================================================================
-
-fn apply_tree(repo_path: &Path, target_files: &BTreeMap<String, String>) -> Result<()> {
-    let repo_root = repo_path
-        .parent()
-        .context("Invalid repository path")?
-        .canonicalize()?;
-
-    let current_files = match get_head_commit(repo_path)? {
-        Some(current_hash) => {
-            let commit = get_commit(repo_path, &current_hash)?;
-
-            load_tree_files(repo_path, &commit.tree)?
-        }
-
-        None => BTreeMap::new(),
-    };
-
-    // Remove files that no longer exist in target.
-    for path in current_files.keys() {
-        if !target_files.contains_key(path) {
-            let full_path = safe_join(&repo_root, path)?;
-
-            if full_path.exists() {
-                fs::remove_file(&full_path)?;
-            }
-        }
-    }
-
-    // Write target files.
-    for (path, blob_hash) in target_files {
-        let full_path = safe_join(&repo_root, path)?;
-
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let blob_path = repo_path.join("objects").join("blobs").join(blob_hash);
-
-        if !blob_path.exists() {
-            anyhow::bail!("Blob object not found: {}", blob_hash);
-        }
-
-        let data = fs::read(&blob_path)?;
-        fs::write(&full_path, data)?;
-    }
-
-    Ok(())
-}
-
-// ============================================================================
 // BINARY DETECTION
 // ============================================================================
 
 fn is_binary(data: &[u8]) -> bool {
     let sample = &data[..data.len().min(8000)];
 
-    sample.contains(&0u8)
+    sample.contains(&0u8) || std::str::from_utf8(data).is_err()
 }
 
 // ============================================================================
@@ -1080,6 +833,38 @@ mod tests {
         hash
     }
 
+    #[test]
+    fn merge_base_ignores_shortcut_to_older_common_ancestor() {
+        let (_dir, repo) = setup_repo();
+        let tree = "a".repeat(64);
+        let old = raw_commit(&repo, &tree, vec![], "old");
+        let best = raw_commit(&repo, &tree, vec![old.clone()], "best");
+        let side = raw_commit(&repo, &tree, vec![best.clone()], "side");
+        let ours = raw_commit(&repo, &tree, vec![old, side], "shortcut");
+        let theirs = raw_commit(&repo, &tree, vec![best.clone()], "theirs");
+        for (a, b) in [(&ours, &theirs), (&theirs, &ours)] {
+            assert_eq!(
+                find_common_ancestor(&repo, a, b).unwrap().as_ref(),
+                Some(&best)
+            );
+        }
+    }
+
+    #[test]
+    fn criss_cross_reports_both_bases_in_stable_order() {
+        let (_dir, repo) = setup_repo();
+        let tree = "a".repeat(64);
+        let root = raw_commit(&repo, &tree, vec![], "root");
+        let a = raw_commit(&repo, &tree, vec![root.clone()], "a");
+        let b = raw_commit(&repo, &tree, vec![root], "b");
+        let left = raw_commit(&repo, &tree, vec![a.clone(), b.clone()], "left");
+        let right = raw_commit(&repo, &tree, vec![b.clone(), a.clone()], "right");
+        let error = |x, y| find_common_ancestor(&repo, x, y).unwrap_err().to_string();
+        let message = error(&left, &right);
+        assert_eq!(message, error(&right, &left));
+        assert!(message.contains(&a) && message.contains(&b));
+    }
+
     // ------------------------------------------------------------------
     // Basic helper tests
     // ------------------------------------------------------------------
@@ -1089,7 +874,7 @@ mod tests {
         let (_dir, repo_path) = setup_repo();
 
         let state = MergeState {
-            merge_head: "abc123".to_string(),
+            merge_head: "a".repeat(64),
             conflicts: vec![MergeConflict {
                 path: "file.txt".to_string(),
                 kind: MergeConflictKind::BothModified,
@@ -1100,7 +885,7 @@ mod tests {
 
         let loaded = MergeState::load(&repo_path).unwrap().unwrap();
 
-        assert_eq!(loaded.merge_head, "abc123");
+        assert_eq!(loaded.merge_head, state.merge_head);
         assert_eq!(loaded.conflicts.len(), 1);
         assert_eq!(loaded.conflicts[0].path, "file.txt");
     }
@@ -1391,11 +1176,11 @@ mod tests {
         assert_eq!(read_merge_head(&repo_path).unwrap(), None);
 
         fs::write(repo_path.join("MERGE_HEAD"), "abcdef123456\n").unwrap();
+        assert!(read_merge_head(&repo_path).is_err());
 
-        assert_eq!(
-            read_merge_head(&repo_path).unwrap(),
-            Some("abcdef123456".to_string())
-        );
+        let hash = "ab".repeat(32);
+        fs::write(repo_path.join("MERGE_HEAD"), format!("{hash}\n")).unwrap();
+        assert_eq!(read_merge_head(&repo_path).unwrap(), Some(hash));
     }
 
     // ------------------------------------------------------------------

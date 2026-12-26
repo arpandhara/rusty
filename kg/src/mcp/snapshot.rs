@@ -3,8 +3,7 @@
 //! The MCP server never holds `graph.redb` open between calls. Tool calls use
 //! [`Snapshot::with_query`], which stats the file, opens the store read-only
 //! under the shared lock, and runs store-backed queries without materializing
-//! the full graph. The cached metadata reuses the snapshot state token when
-//! `(mtime, len)` is unchanged. [`Snapshot::snapshot`] remains available for
+//! the full graph. The snapshot state token reflects `(mtime, len)`. [`Snapshot::snapshot`] remains available for
 //! callers that explicitly want a cached full in-memory graph.
 
 use std::fs;
@@ -50,15 +49,10 @@ impl std::fmt::Debug for CachedGraph {
     }
 }
 
-/// Lightweight metadata cache used by lazy store-backed MCP queries.
-#[derive(Debug, Clone)]
-struct CachedMeta {
-    repo_name: String,
-    state: String,
-    stale: bool,
-    modified: SystemTime,
-    len: u64,
-}
+/// Host-specific committed snapshot validation, evaluated under the reader
+/// lock on every call. HEAD and the stale sentinel can change independently
+/// of the database modification time.
+pub type Freshness = fn(&Path, &Path, &GraphStore) -> anyhow::Result<bool>;
 
 /// Startup and per-call failures.
 #[derive(Debug, Error)]
@@ -89,7 +83,7 @@ pub struct Snapshot {
     store_dir: PathBuf,
     graph_path: PathBuf,
     cached: Option<CachedGraph>,
-    meta: Option<CachedMeta>,
+    pub(super) freshness: Option<Freshness>,
 }
 
 impl Snapshot {
@@ -166,7 +160,7 @@ impl Snapshot {
             store_dir,
             graph_path,
             cached: None,
-            meta: None,
+            freshness: None,
         })
     }
 
@@ -185,7 +179,6 @@ impl Snapshot {
     /// Drop the cached graph so the store handle is definitely closed.
     pub fn clear_cache(&mut self) {
         self.cached = None;
-        self.meta = None;
     }
 
     /// Run a read-only query against a store-backed [`QueryEngine`] without
@@ -198,198 +191,148 @@ impl Snapshot {
         &mut self,
         run: impl FnOnce(&QueryEngine<'_>, &str, &str, bool) -> T,
     ) -> Result<T, SnapshotError> {
-        let metadata = fs::metadata(&self.graph_path).map_err(|error| {
-            SnapshotError::Load(format!(
-                "cannot inspect store at {}: {error}",
-                self.graph_path.display()
-            ))
-        })?;
-        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let len = metadata.len();
-        let cached = self
-            .meta
-            .as_ref()
-            .filter(|meta| meta.modified == modified && meta.len == len)
-            .map(|meta| (meta.repo_name.clone(), meta.state.clone(), meta.stale));
-
-        let mut attempt = 0;
-        loop {
-            let _lock = match StoreLock::try_acquire_shared(&self.store_dir) {
-                Ok(lock) => lock,
-                Err(EngineError::StoreBusy { .. }) if attempt < BUSY_RETRIES => {
-                    attempt += 1;
-                    std::thread::sleep(BUSY_RETRY_DELAY);
-                    continue;
-                }
-                Err(EngineError::StoreBusy { .. }) => return Err(SnapshotError::Busy),
-                Err(error) => {
-                    return Err(SnapshotError::Load(format!(
-                        "failed to lock store at {}: {error}",
-                        self.store_dir.display()
-                    )));
-                }
-            };
-
-            match GraphStore::open_existing(&self.graph_path) {
-                Ok(store) => {
-                    let (repo_name, state, stale) = match cached.clone() {
-                        Some(meta) => meta,
-                        None => {
-                            let repo_name = store
-                                .repo_name()
-                                .map_err(|error| {
-                                    SnapshotError::Load(format!(
-                                        "failed to read repository name: {error}"
-                                    ))
-                                })?
-                                .unwrap_or_else(|| {
-                                    self.repo_root
-                                        .file_name()
-                                        .and_then(|name| name.to_str())
-                                        .unwrap_or("unknown")
-                                        .to_string()
-                                });
-                            let stale = store.is_stale().unwrap_or(false)
-                                || self.store_dir.join("STALE").is_file();
-                            let state = format!(
-                                "{:x}-{len}",
-                                modified
-                                    .duration_since(SystemTime::UNIX_EPOCH)
-                                    .map(|duration| duration.as_nanos())
-                                    .unwrap_or(0)
-                            );
-                            (repo_name, state, stale)
-                        }
-                    };
-                    let config = QueryConfig {
-                        repo_name: Some(repo_name.clone()),
-                        ..QueryConfig::default()
-                    };
-                    let engine =
-                        QueryEngine::from_store(&store, repo_name.clone(), config);
-                    let result = run(&engine, &repo_name, &state, stale);
-                    drop(engine);
-                    drop(store);
-                    self.meta = Some(CachedMeta {
-                        repo_name,
-                        state,
-                        stale,
-                        modified,
-                        len,
-                    });
-                    return Ok(result);
-                }
-                Err(error) if is_busy(&error) && attempt < BUSY_RETRIES => {
-                    attempt += 1;
-                    std::thread::sleep(BUSY_RETRY_DELAY);
-                }
-                Err(error) if is_busy(&error) => return Err(SnapshotError::Busy),
-                Err(error) => {
-                    return Err(SnapshotError::Load(format!(
-                        "failed to open store at {}: {error}",
-                        self.graph_path.display()
-                    )));
-                }
-            }
-        }
+        self.query_with_retry(std::thread::sleep, run)
     }
 
-    /// Return the cached graph, reloading it when the file identity changed.
+    fn query_with_retry<T>(
+        &self,
+        wait: impl FnMut(Duration),
+        run: impl FnOnce(&QueryEngine<'_>, &str, &str, bool) -> T,
+    ) -> Result<T, SnapshotError> {
+        self.with_store(wait, |store, repo_name, state, stale, _, _| {
+            let config = QueryConfig {
+                repo_name: Some(repo_name.clone()),
+                ..QueryConfig::default()
+            };
+            let query = QueryEngine::from_store(store, repo_name.clone(), config);
+            Ok(run(&query, &repo_name, &state, stale))
+        })
+    }
+
+    /// Reuse the full graph, but always recheck external freshness signals.
     pub fn snapshot(&mut self) -> Result<&CachedGraph, SnapshotError> {
-        let metadata = fs::metadata(&self.graph_path).map_err(|error| {
-            SnapshotError::Load(format!(
-                "cannot inspect store at {}: {error}",
-                self.graph_path.display()
-            ))
-        })?;
-        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let len = metadata.len();
-
-        let fresh = self
-            .cached
-            .as_ref()
-            .is_some_and(|cached| cached.modified == modified && cached.len == len);
-
-        if !fresh {
-            let cached = self.load(modified, len)?;
-            self.cached = Some(cached);
-        }
-
-        Ok(self.cached.as_ref().expect("cache was populated above"))
-    }
-
-    fn load(&self, modified: SystemTime, len: u64) -> Result<CachedGraph, SnapshotError> {
-        let mut attempt = 0;
-        loop {
-            let _lock = match StoreLock::try_acquire_shared(&self.store_dir) {
-                Ok(lock) => lock,
-                Err(EngineError::StoreBusy { .. }) if attempt < BUSY_RETRIES => {
-                    attempt += 1;
-                    std::thread::sleep(BUSY_RETRY_DELAY);
-                    continue;
+        let (loaded, stale) = self.with_store(
+            std::thread::sleep,
+            |store, repo_name, state, stale, modified, len| {
+                if self
+                    .cached
+                    .as_ref()
+                    .is_some_and(|cache| cache.state == state)
+                {
+                    return Ok((None, stale));
                 }
-                Err(EngineError::StoreBusy { .. }) => return Err(SnapshotError::Busy),
-                Err(error) => {
-                    return Err(SnapshotError::Load(format!(
-                        "failed to lock store at {}: {error}",
-                        self.store_dir.display()
-                    )));
-                }
-            };
-
-            match GraphStore::open_existing(&self.graph_path) {
-                Ok(store) => {
-                    let graph = store.load_graph().map_err(|error| {
-                        SnapshotError::Load(format!("failed to load graph: {error}"))
-                    })?;
-                    let repo_name = store
-                        .repo_name()
-                        .map_err(|error| {
-                            SnapshotError::Load(format!("failed to read repository name: {error}"))
-                        })?
-                        .unwrap_or_else(|| {
-                            self.repo_root
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or("unknown")
-                                .to_string()
-                        });
-                    let stale = store.is_stale().unwrap_or(false)
-                        || self.store_dir.join("STALE").is_file();
-                    drop(store);
-                    // Re-read metadata after closing redb because opening/closing redb on
-                    // Windows can update graph.redb's mtime even when no writes occurred.
-                    let (modified, len) = fs::metadata(&self.graph_path)
-                        .map(|meta| (meta.modified().unwrap_or(modified), meta.len()))
-                        .unwrap_or((modified, len));
-                    let state = format!(
-                        "{:x}-{len}",
-                        modified
-                            .duration_since(SystemTime::UNIX_EPOCH)
-                            .map(|duration| duration.as_nanos())
-                            .unwrap_or(0)
-                    );
-                    return Ok(CachedGraph {
+                let graph = store
+                    .load_graph()
+                    .map_err(|e| SnapshotError::Load(e.to_string()))?;
+                Ok((
+                    Some(CachedGraph {
                         graph,
                         repo_name,
                         state,
                         stale,
                         modified,
                         len,
-                    });
-                }
-                Err(error) if is_busy(&error) && attempt < BUSY_RETRIES => {
+                    }),
+                    stale,
+                ))
+            },
+        )?;
+        if let Some(loaded) = loaded {
+            self.cached = Some(loaded);
+        }
+        let cached = self
+            .cached
+            .as_mut()
+            .ok_or_else(|| SnapshotError::Load("empty graph cache".into()))?;
+        cached.stale = stale;
+        Ok(cached)
+    }
+
+    fn with_store<T>(
+        &self,
+        mut wait: impl FnMut(Duration),
+        run: impl FnOnce(&GraphStore, String, String, bool, SystemTime, u64) -> Result<T, SnapshotError>,
+    ) -> Result<T, SnapshotError> {
+        let mut attempt = 0;
+        let start = std::time::Instant::now();
+        loop {
+            let lock = StoreLock::try_acquire_shared(&self.store_dir);
+            let _lock = match lock {
+                Ok(lock) => lock,
+                Err(EngineError::StoreBusy { .. }) if attempt < BUSY_RETRIES => {
                     attempt += 1;
-                    std::thread::sleep(BUSY_RETRY_DELAY);
+                    wait(BUSY_RETRY_DELAY);
+                    continue;
                 }
-                Err(error) if is_busy(&error) => return Err(SnapshotError::Busy),
+                Err(EngineError::StoreBusy { .. }) => {
+                    tracing::debug!(elapsed=?start.elapsed(), attempt, "MCP shared lock retries exhausted");
+                    return Err(SnapshotError::Busy);
+                }
+                Err(error) => return Err(SnapshotError::Load(error.to_string())),
+            };
+            let store = match GraphStore::open_existing(&self.graph_path) {
+                Ok(store) => store,
+                Err(error) if is_busy(&error) && attempt < BUSY_RETRIES => {
+                    drop(_lock);
+                    attempt += 1;
+                    wait(BUSY_RETRY_DELAY);
+                    continue;
+                }
+                Err(error) if is_busy(&error) => {
+                    tracing::debug!(elapsed=?start.elapsed(), attempt, "MCP database open retries exhausted");
+                    return Err(SnapshotError::Busy);
+                }
                 Err(error) => {
                     return Err(SnapshotError::Load(format!(
                         "failed to open store at {}: {error}",
                         self.graph_path.display()
                     )));
                 }
-            }
+            };
+            let metadata =
+                fs::metadata(&self.graph_path).map_err(|e| SnapshotError::Load(e.to_string()))?;
+            let modified = metadata
+                .modified()
+                .map_err(|e| SnapshotError::Load(e.to_string()))?;
+            let len = metadata.len();
+            let state = format!(
+                "{:x}-{len}",
+                modified
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let repo_name = store
+                .repo_name()
+                .map_err(|e| SnapshotError::Load(e.to_string()))?
+                .unwrap_or_else(|| {
+                    self.repo_root
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("unknown")
+                        .to_string()
+                });
+            let stale = if let Some(fresh) = self.freshness {
+                !fresh(&self.repo_root, &self.store_dir, &store)
+                    .map_err(|e| SnapshotError::Load(e.to_string()))?
+            } else {
+                store
+                    .is_stale()
+                    .map_err(|e| SnapshotError::Load(e.to_string()))?
+                    || self
+                        .store_dir
+                        .join("STALE")
+                        .try_exists()
+                        .map_err(|e| SnapshotError::Load(e.to_string()))?
+            };
+            return run(
+                &store,
+                repo_name,
+                format!("{state}-{}", u8::from(stale)),
+                stale,
+                modified,
+                len,
+            );
         }
     }
 }
@@ -531,6 +474,44 @@ mod tests {
     }
 
     #[test]
+    fn mcp_query_retries_through_transient_writer_lock() {
+        let dir = tempdir().unwrap();
+        crate::init_kg_repository(dir.path()).unwrap();
+        let mut writer = crate::Engine::open(dir.path()).unwrap();
+        writer
+            .update_file_content("lib.rs", "pub fn save() {}\n")
+            .unwrap();
+        let mut held = Some(writer);
+        let snapshot = Snapshot::new(dir.path(), ".kg").unwrap();
+        // Release on the first observed contention, not after a wall-clock
+        // sleep that competes with the scheduler and redb close.
+        let found = snapshot
+            .query_with_retry(
+                |delay| {
+                    assert_eq!(delay, BUSY_RETRY_DELAY);
+                    drop(held.take().expect("unexpected second retry"));
+                },
+                |query, _, _, _| query.resolve_symbol("save"),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(held.is_none());
+        assert_eq!(found.name, "save");
+    }
+
+    #[test]
+    fn persistent_writer_exhausts_retry_budget() {
+        let dir = tempdir().unwrap();
+        write_store(dir.path());
+        let snapshot = Snapshot::new(dir.path(), ".kg").unwrap();
+        let _writer = StoreLock::acquire(snapshot.store_dir()).unwrap();
+        let mut delays = vec![];
+        let result = snapshot.query_with_retry(|delay| delays.push(delay), |_, _, _, _| ());
+        assert!(matches!(result, Err(SnapshotError::Busy)));
+        assert_eq!(delays, vec![BUSY_RETRY_DELAY; BUSY_RETRIES]);
+    }
+
+    #[test]
     fn with_query_runs_store_backed_queries_without_full_graph_snapshot() {
         let directory = tempdir().unwrap();
         write_store(directory.path());
@@ -550,10 +531,18 @@ mod tests {
         assert_eq!(first.nodes, 1);
         assert!(snapshot.cached.is_none());
 
-        let second_state = snapshot
-            .with_query(|_, _, state, _| state.to_string())
+        let first_state = snapshot
+            .with_query(|_, _, state, _| state.to_owned())
             .unwrap();
-        let first_state = snapshot.meta.as_ref().unwrap().state.clone();
-        assert_eq!(second_state, first_state);
+        assert!(!snapshot.snapshot().unwrap().stale);
+        fs::write(directory.path().join(".kg/STALE"), "stale").unwrap();
+        assert!(snapshot.snapshot().unwrap().stale);
+        let second_state = snapshot
+            .with_query(|_, _, state, stale| {
+                assert!(stale);
+                state.to_string()
+            })
+            .unwrap();
+        assert_ne!(second_state, first_state);
     }
 }

@@ -18,6 +18,46 @@ pub const LEGACY_FALLBACK_VERSION: &str = "2025-06-18";
 /// Maximum bytes in one request line, excluding the trailing newline.
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
+/// Read exactly one frame, retaining at most the payload limit and one CR.
+/// Oversized frames are drained through LF (or EOF) before returning an error.
+pub fn read_frame(
+    reader: &mut impl std::io::BufRead,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<Option<Result<(), RpcError>>> {
+    buffer.clear();
+    let mut oversized = false;
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            if buffer.is_empty() && !oversized {
+                return Ok(None);
+            }
+            break;
+        }
+        let end = bytes.iter().position(|&b| b == b'\n');
+        let count = end.unwrap_or(bytes.len());
+        if count > MAX_REQUEST_BYTES + 1 - buffer.len() {
+            oversized = true;
+        } else if !oversized {
+            buffer.extend_from_slice(&bytes[..count]);
+        }
+        reader.consume(count + usize::from(end.is_some()));
+        if end.is_some() {
+            break;
+        }
+    }
+    if buffer.last() == Some(&b'\r') {
+        buffer.pop();
+    }
+    if oversized || buffer.len() > MAX_REQUEST_BYTES {
+        return Ok(Some(Err(RpcError::new(
+            INVALID_REQUEST,
+            format!("request exceeds the {MAX_REQUEST_BYTES} byte limit"),
+        ))));
+    }
+    Ok(Some(Ok(())))
+}
+
 /// Maximum bytes in one serialized JSON-RPC response.
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -275,6 +315,34 @@ pub fn id_key(id: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framing_bounds_fragmented_lines_and_recovers_at_the_next_frame() {
+        use std::io::{BufReader, Read};
+        let input = std::io::repeat(b'x')
+            .take((MAX_REQUEST_BYTES * 12) as u64)
+            .chain(&b"\nnext\r\n"[..])
+            .chain(std::io::repeat(b'y').take(MAX_REQUEST_BYTES as u64))
+            .chain(&b"\r\nlast"[..]);
+        let mut reader = BufReader::with_capacity(113, input);
+        let mut bytes = Vec::new();
+        assert!(
+            read_frame(&mut reader, &mut bytes)
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(bytes.capacity() <= 2 * (MAX_REQUEST_BYTES + 1));
+        for len in [4, MAX_REQUEST_BYTES, 4] {
+            read_frame(&mut reader, &mut bytes)
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes.len(), len);
+        }
+        assert_eq!(bytes, b"last");
+        assert!(read_frame(&mut reader, &mut bytes).unwrap().is_none());
+    }
 
     #[test]
     fn parses_request_and_notification() {

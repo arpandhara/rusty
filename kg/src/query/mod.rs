@@ -13,7 +13,7 @@
 //! # fn demo(engine: &Engine) -> Result<(), Box<dyn std::error::Error>> {
 //! let query = engine.query();
 //! let overview = query.overview(Default::default())?;
-//! assert_eq!(overview.nodes, engine.graph().node_count());
+//! assert_eq!(overview.nodes, engine.graph()?.node_count());
 //! # Ok(())
 //! # }
 //! ```
@@ -29,7 +29,7 @@ mod source;
 mod symbol;
 
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
 use crate::graph::{GraphEdge, MemoryGraph};
 use crate::model::{CodeEntityNode, EdgeKind, NodeKind, SourceSpan, SymbolUri};
@@ -59,8 +59,7 @@ pub use overview::{
     ModuleSummary, OverviewOptions, OverviewReport,
 };
 pub use serializers::{
-    JSON_SCHEMA_VERSION, OutputFormat, QueryOutput, RenderOptions, estimate_tokens,
-    short_symbol_id,
+    JSON_SCHEMA_VERSION, OutputFormat, QueryOutput, RenderOptions, estimate_tokens, short_symbol_id,
 };
 
 /// A stable, presentation-ready reference to a graph node.
@@ -228,6 +227,7 @@ impl Default for QueryConfig {
 /// materializes records touched by a query; it never loads the full graph.
 pub struct QueryEngine<'g> {
     source: QuerySourceRef<'g>,
+    request: Option<Arc<source::Budget>>,
     config: QueryConfig,
     lazy_graph: std::sync::Arc<OnceLock<MemoryGraph>>,
 }
@@ -236,6 +236,7 @@ impl Clone for QueryEngine<'_> {
     fn clone(&self) -> Self {
         Self {
             source: self.source,
+            request: self.request.clone(),
             config: self.config.clone(),
             lazy_graph: std::sync::Arc::new(OnceLock::new()),
         }
@@ -247,6 +248,7 @@ impl<'g> QueryEngine<'g> {
     pub fn new(graph: &'g MemoryGraph, config: QueryConfig) -> Self {
         Self {
             source: QuerySourceRef::Memory(graph),
+            request: None,
             config,
             lazy_graph: std::sync::Arc::new(OnceLock::new()),
         }
@@ -263,6 +265,7 @@ impl<'g> QueryEngine<'g> {
         }
         Self {
             source: QuerySourceRef::Store(store),
+            request: None,
             config,
             lazy_graph: std::sync::Arc::new(OnceLock::new()),
         }
@@ -283,14 +286,18 @@ impl<'g> QueryEngine<'g> {
     ///
     /// For a store-backed engine this loads the full graph on first call; normal
     /// read-only queries do not call this and never trigger a full load.
-    pub fn graph(&self) -> &MemoryGraph {
+    pub fn graph(&self) -> Result<&MemoryGraph, QueryError> {
         match self.source {
-            QuerySourceRef::Memory(graph) => graph,
-            QuerySourceRef::Store(store) => self.lazy_graph.get_or_init(|| {
-                store
+            QuerySourceRef::Memory(graph) => Ok(graph),
+            QuerySourceRef::Store(store) => {
+                if let Some(graph) = self.lazy_graph.get() {
+                    return Ok(graph);
+                }
+                let loaded = store
                     .load_graph()
-                    .expect("failed to load graph for explicit graph access")
-            }),
+                    .map_err(|e| QueryError::Storage(e.to_string()))?;
+                Ok(self.lazy_graph.get_or_init(|| loaded))
+            }
         }
     }
 
@@ -299,34 +306,55 @@ impl<'g> QueryEngine<'g> {
         &self.config
     }
 
+    /// Share one budget across all queries made by a single MCP tool call.
+    pub(crate) fn for_request(&self, cancelled: Arc<AtomicBool>) -> Self {
+        let mut query = self.clone();
+        query
+            .request
+            .get_or_insert_with(|| Arc::new(source::Budget::new(cancelled)));
+        query
+    }
+
+    fn bounded(&self) -> source::BoundedSource<'g> {
+        source::BoundedSource {
+            source: self.source,
+            budget: self
+                .request
+                .clone()
+                .unwrap_or_else(|| Arc::new(source::Budget::new(Default::default()))),
+        }
+    }
+
     /// Read all indexed nodes for one repository-relative file.
-    pub fn nodes_for_file(
-        &self,
-        file_path: &str,
-    ) -> Result<Vec<CodeEntityNode>, QueryError> {
+    pub fn nodes_for_file(&self, file_path: &str) -> Result<Vec<CodeEntityNode>, QueryError> {
+        if self.request.is_some() {
+            return self.bounded().nodes_for_file(file_path);
+        }
         self.source.nodes_for_file(file_path)
     }
 
     /// Resolve one symbol, failing on ambiguity.
     pub fn resolve_symbol(&self, query: &str) -> Result<SymbolRef, QueryError> {
         let _span = tracing::debug_span!("query.resolve_symbol", symbol = query).entered();
-        let uri = symbol::resolve_one_source(&self.source, query)?;
-        self.symbol_ref_for_uri(&uri)
+        let source = self.bounded();
+        let uri = symbol::resolve_one_source(&source, query)?;
+        Self::symbol_ref_for_uri(&source, &uri)
     }
 
     /// Resolve every symbol matching a query.
     pub fn resolve_symbols(&self, query: &str) -> Result<Vec<SymbolRef>, QueryError> {
-        let uris = symbol::resolve_all_source(&self.source, query)?;
-        let mut results = Vec::with_capacity(uris.len());
-        for uri in uris {
-            results.push(self.symbol_ref_for_uri(&uri)?);
-        }
-        Ok(results)
+        let source = self.bounded();
+        symbol::resolve_all_source(&source, query)?
+            .iter()
+            .map(|uri| Self::symbol_ref_for_uri(&source, uri))
+            .collect()
     }
 
-    fn symbol_ref_for_uri(&self, uri: &SymbolUri) -> Result<SymbolRef, QueryError> {
-        let node = self
-            .source
+    fn symbol_ref_for_uri(
+        source: &impl QuerySource,
+        uri: &SymbolUri,
+    ) -> Result<SymbolRef, QueryError> {
+        let node = source
             .get_node(uri)?
             .ok_or_else(|| QueryError::Storage(format!("resolved symbol '{uri}' disappeared")))?;
         Ok(SymbolRef::from_node(&node))
@@ -345,9 +373,10 @@ impl<'g> QueryEngine<'g> {
             direction = opts.direction.as_str()
         )
         .entered();
-        let root = symbol::resolve_one_source(&self.source, query)?;
+        let source = self.bounded();
+        let root = symbol::resolve_one_source(&source, query)?;
         neighborhood::build_source(
-            &self.source,
+            &source,
             &[root],
             opts,
             self.config.max_neighborhood_depth,
@@ -367,9 +396,10 @@ impl<'g> QueryEngine<'g> {
             depth = opts.max_depth
         )
         .entered();
-        let roots = symbol::resolve_all_source(&self.source, query)?;
+        let source = self.bounded();
+        let roots = symbol::resolve_all_source(&source, query)?;
         neighborhood::build_source(
-            &self.source,
+            &source,
             &roots,
             opts,
             self.config.max_neighborhood_depth,
@@ -386,9 +416,10 @@ impl<'g> QueryEngine<'g> {
         let _span =
             tracing::debug_span!("query.blast_radius", symbol = query, depth = opts.max_depth)
                 .entered();
-        let root = symbol::resolve_one_source(&self.source, query)?;
+        let source = self.bounded();
+        let root = symbol::resolve_one_source(&source, query)?;
         blast_radius::build_source(
-            &self.source,
+            &source,
             &[root],
             opts,
             self.config.max_impact_depth,
@@ -408,10 +439,25 @@ impl<'g> QueryEngine<'g> {
             depth = opts.max_depth
         )
         .entered();
-        let roots = symbol::resolve_all_source(&self.source, query)?;
+        let source = self.bounded();
+        let roots = symbol::resolve_all_source(&source, query)?;
         blast_radius::build_source(
-            &self.source,
+            &source,
             &roots,
+            opts,
+            self.config.max_impact_depth,
+            self.config.max_impact_nodes,
+        )
+    }
+
+    pub(crate) fn impact_roots(
+        &self,
+        roots: &[SymbolUri],
+        opts: BlastRadiusOptions,
+    ) -> Result<BlastRadiusReport, QueryError> {
+        blast_radius::build_source(
+            &self.bounded(),
+            roots,
             opts,
             self.config.max_impact_depth,
             self.config.max_impact_nodes,
@@ -422,39 +468,32 @@ impl<'g> QueryEngine<'g> {
     ///
     /// Unlike the other queries this cannot fail on symbol resolution; the only
     /// limits are the optional node and edge caps in [`ExportOptions`].
-    pub fn export(&self, opts: ExportOptions) -> ExportReport {
-        let _span = tracing::debug_span!(
-            "query.export",
-            max_nodes = ?opts.max_nodes,
-            max_edges = ?opts.max_edges
-        )
-        .entered();
-        let repo_name = self
-            .repo_name()
-            .unwrap_or_else(|| "unknown".to_string());
+    pub fn export(&self, opts: ExportOptions) -> Result<ExportReport, QueryError> {
+        let repo_name = self.repo_name().unwrap_or_else(|| "unknown".to_string());
         match self.source {
-            QuerySourceRef::Memory(graph) => export::build(graph, repo_name, opts),
-            QuerySourceRef::Store(_) => self
-                .try_export(opts)
-                .expect("failed to export from the persistent store"),
+            QuerySourceRef::Memory(graph) => Ok(export::build(graph, repo_name, opts)),
+            QuerySourceRef::Store(_) => export::build_source(&self.source, repo_name, opts),
         }
     }
 
-    /// Fallible variant of [`QueryEngine::export`] that surfaces store errors.
+    /// Alias retained for callers using the original fallible interface.
     pub fn try_export(&self, opts: ExportOptions) -> Result<ExportReport, QueryError> {
-        let repo_name = self
-            .repo_name()
-            .unwrap_or_else(|| "unknown".to_string());
-        export::build_source(&self.source, repo_name, opts)
+        self.export(opts)
     }
 
     /// Repository shape: languages, modules, core types, and entrypoints.
     pub fn overview(&self, opts: OverviewOptions) -> Result<OverviewReport, QueryError> {
         let _span =
             tracing::debug_span!("query.overview", max_modules = opts.max_modules).entered();
-        let repo_name = self
-            .repo_name()
-            .unwrap_or_else(|| "unknown".to_string());
+        let repo_name = self.repo_name().unwrap_or_else(|| "unknown".to_string());
+        if self.request.is_some() {
+            return overview::build_source(
+                &self.bounded(),
+                repo_name,
+                opts,
+                self.config.max_overview_modules,
+            );
+        }
         overview::build_source(
             &self.source,
             repo_name,
@@ -477,10 +516,11 @@ impl<'g> QueryEngine<'g> {
             max_depth = opts.max_depth
         )
         .entered();
-        let from_uri = symbol::resolve_one_source(&self.source, from)?;
-        let to_uri = symbol::resolve_one_source(&self.source, to)?;
+        let source = self.bounded();
+        let from_uri = symbol::resolve_one_source(&source, from)?;
+        let to_uri = symbol::resolve_one_source(&source, to)?;
         callchain::build_source(
-            &self.source,
+            &source,
             &from_uri,
             &to_uri,
             opts,
@@ -636,7 +676,7 @@ mod integration_tests {
         let mem_chain = memory
             .callchain("main", "save", callchain_opts.clone())
             .unwrap();
-        let mem_export = memory.export(export_opts.clone());
+        let mem_export = memory.export(export_opts.clone()).unwrap();
         let mem_file_nodes = memory.nodes_for_file("main.rs").unwrap();
         let mem_unknown = memory.resolve_symbol("definitely_missing_symbol");
         assert!(mem_unknown.is_err());
@@ -651,9 +691,7 @@ mod integration_tests {
 
         assert_eq!(store_query.overview(overview_opts).unwrap(), mem_overview);
         assert_eq!(
-            store_query
-                .neighborhood("save", neighborhood_opts)
-                .unwrap(),
+            store_query.neighborhood("save", neighborhood_opts).unwrap(),
             mem_neighborhood
         );
         assert_eq!(
@@ -666,12 +704,16 @@ mod integration_tests {
                 .unwrap(),
             mem_chain
         );
-        assert_eq!(store_query.export(export_opts), mem_export);
+        assert_eq!(store_query.export(export_opts).unwrap(), mem_export);
         assert_eq!(
             store_query.nodes_for_file("main.rs").unwrap(),
             mem_file_nodes
         );
-        assert!(store_query.resolve_symbol("definitely_missing_symbol").is_err());
+        assert!(
+            store_query
+                .resolve_symbol("definitely_missing_symbol")
+                .is_err()
+        );
         assert!(!lazy.graph_loaded());
         assert!(!store_query.memory_graph_loaded());
     }

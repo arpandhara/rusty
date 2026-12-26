@@ -44,15 +44,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(index.files_removed, 0);
     assert_eq!(engine.store().verify()?.files, 2);
     assert!(engine.stored_hash("src/lib.rs")?.is_some());
-    let indexed_nodes = engine.graph().node_count();
-    let indexed_edges = engine.graph().edge_count();
+    let indexed_nodes = engine.graph()?.node_count();
+    let indexed_edges = engine.graph()?.edge_count();
     assert!(indexed_edges > 0);
 
     // 2. Re-index without changes is deterministic.
-    let before = engine.graph().clone();
+    let before = engine.graph()?.clone();
     let repeat = engine.index_repository()?;
     assert_eq!(repeat.nodes_written, index.nodes_written);
-    assert_eq!(before.node_count(), engine.graph().node_count());
+    assert_eq!(before.node_count(), engine.graph()?.node_count());
 
     // 3. Incremental update reuses node identities and preserves call edges.
     write(
@@ -63,8 +63,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let update = engine.update_file("src/lib.rs")?;
     assert_eq!(update.status, FileStatus::Updated);
     assert!(update.nodes_reused >= 2);
-    assert_eq!(engine.graph().node_count(), indexed_nodes);
-    assert_eq!(engine.graph().edge_count(), indexed_edges);
+    assert_eq!(engine.graph()?.node_count(), indexed_nodes);
+    assert_eq!(engine.graph()?.edge_count(), indexed_edges);
     assert_eq!(engine.store().verify()?.nodes, indexed_nodes);
 
     // 4. The same contents are a no-op.
@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let removal = engine.apply_path("src/main.rs")?;
     assert_eq!(removal.status, FileStatus::Removed);
     assert!(engine.stored_hash("src/main.rs")?.is_none());
-    assert!(engine.graph().find_nodes_by_file("src/main.rs").is_empty());
+    assert!(engine.graph()?.find_nodes_by_file("src/main.rs").is_empty());
     assert_eq!(engine.store().verify()?.files, 1);
 
     // 6. Hook bridge: explicit paths + commit metadata.
@@ -94,8 +94,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "Phase 5 smoke test passed. Files={} nodes={} edges={} commit={}",
         engine.store().verify()?.files,
-        engine.graph().node_count(),
-        engine.graph().edge_count(),
+        engine.graph()?.node_count(),
+        engine.graph()?.edge_count(),
         engine.store().last_commit()?.unwrap_or_default()
     );
 

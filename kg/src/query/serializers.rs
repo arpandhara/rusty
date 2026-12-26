@@ -159,7 +159,11 @@ impl<'a> QueryOutput<'a> {
     }
 
     /// Render in the requested format and return `(text, token_estimate)`.
-    pub fn render_with_estimate(&self, format: OutputFormat, opts: RenderOptions) -> (String, usize) {
+    pub fn render_with_estimate(
+        &self,
+        format: OutputFormat,
+        opts: RenderOptions,
+    ) -> (String, usize) {
         let text = self.render(format, opts);
         let estimate = estimate_tokens(text.len());
         (text, estimate)
@@ -167,7 +171,10 @@ impl<'a> QueryOutput<'a> {
 
     /// Build the JSON envelope directly as a `serde_json::Value` without a
     /// serialize-then-parse round-trip.
-    pub fn render_json_value(&self, opts: &RenderOptions) -> Result<serde_json::Value, serde_json::Error> {
+    pub fn render_json_value(
+        &self,
+        opts: &RenderOptions,
+    ) -> Result<serde_json::Value, serde_json::Error> {
         let query = query_label(self);
         match *self {
             QueryOutput::Neighborhood(report) => serde_json::to_value(JsonEnvelope {
@@ -446,7 +453,15 @@ fn llm_impact(report: &BlastRadiusReport) -> String {
         let callers: Vec<String> = report
             .direct_callers
             .iter()
-            .map(|c| format!("{}({}:{}) [{}]", c.name, c.file_path, c.start_line, short_symbol_id(&c.uri)))
+            .map(|c| {
+                format!(
+                    "{}({}:{}) [{}]",
+                    c.name,
+                    c.file_path,
+                    c.start_line,
+                    short_symbol_id(&c.uri)
+                )
+            })
             .collect();
         let _ = writeln!(out, "DIRECT: {}", callers.join(", "));
     }
@@ -454,7 +469,15 @@ fn llm_impact(report: &BlastRadiusReport) -> String {
         let trans: Vec<String> = report
             .transitive_dependents
             .iter()
-            .map(|c| format!("{}({}:{}) [{}]", c.name, c.file_path, c.start_line, short_symbol_id(&c.uri)))
+            .map(|c| {
+                format!(
+                    "{}({}:{}) [{}]",
+                    c.name,
+                    c.file_path,
+                    c.start_line,
+                    short_symbol_id(&c.uri)
+                )
+            })
             .collect();
         let _ = writeln!(out, "TRANSITIVE: {}", trans.join(", "));
     }
@@ -1702,7 +1725,7 @@ FILE: src/b.rs [lang: rust]
     fn export_json_contains_every_node_and_edge() {
         let f = fixture();
         let q = engine(&f.graph);
-        let report = q.export(Default::default());
+        let report = q.export(Default::default()).unwrap();
         let json =
             QueryOutput::Export(&report).render(OutputFormat::Json, RenderOptions::default());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -1719,7 +1742,7 @@ FILE: src/b.rs [lang: rust]
     fn export_graph_formats_are_deterministic_and_connected() {
         let f = fixture();
         let q = engine(&f.graph);
-        let report = q.export(Default::default());
+        let report = q.export(Default::default()).unwrap();
 
         for format in [OutputFormat::Mermaid, OutputFormat::Dot] {
             let first = QueryOutput::Export(&report).render(format, RenderOptions::default());
@@ -1736,7 +1759,7 @@ FILE: src/b.rs [lang: rust]
     fn export_markdown_lists_all_sections() {
         let f = fixture();
         let q = engine(&f.graph);
-        let report = q.export(Default::default());
+        let report = q.export(Default::default()).unwrap();
         let markdown =
             QueryOutput::Export(&report).render(OutputFormat::Markdown, RenderOptions::default());
         assert!(markdown.contains("# Graph export: `kg`"));
@@ -1778,7 +1801,10 @@ FILE: src/b.rs [lang: rust]
         let (llm, estimate) =
             output.render_with_estimate(OutputFormat::LlmCompact, RenderOptions::default());
 
-        assert!(llm.len() < compact.len(), "llm:\n{llm}\ncompact:\n{compact}");
+        assert!(
+            llm.len() < compact.len(),
+            "llm:\n{llm}\ncompact:\n{compact}"
+        );
         assert!(llm.contains("sym:"));
         assert!(!llm.contains("sym://"));
         assert_eq!(estimate, estimate_tokens(llm.len()));

@@ -14,14 +14,23 @@ target/
 .vscode/
 *.swp
 
-# Ignore all Markdown files except README.md
+# Publish the readmes, release policy, audit and implementation records.
+# Local working notes and generated reports stay private to each checkout.
 *.md
-md/
 !README.md
+!/RELEASE.md
+!/kg/CHANGELOG.md
+/md/*
+!/md/audit.md
+!/md/PHASE_*_DECISIONS.md
+!/md/RUSTY_DIFF_MANUAL_TESTING.md
+
+# Generated Python files
+__pycache__/
+*.py[cod]
 
 # Local knowledge graph index
 .kg/
 .rusty
 kg/.github/
 kg/md/
-md/

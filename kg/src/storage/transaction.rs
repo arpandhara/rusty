@@ -24,9 +24,9 @@ use crate::model::{CodeEdge, CodeEntityNode, SymbolUri};
 
 use super::error::StorageError;
 use super::schema::{
-    self, FileIndex, TABLE_EDGES, TABLE_EDGE_FILES, TABLE_EDGE_ORDER, TABLE_EDGE_SOURCES,
-    TABLE_EDGE_TARGETS, TABLE_FILE_INDEX, TABLE_META, TABLE_NODE_EDGES, TABLE_NODES,
-    TABLE_NODE_NAMES, edge_key, edge_order_key,
+    self, FileIndex, TABLE_EDGE_FILES, TABLE_EDGE_ORDER, TABLE_EDGE_SOURCES, TABLE_EDGE_TARGETS,
+    TABLE_EDGES, TABLE_FILE_INDEX, TABLE_META, TABLE_NODE_EDGES, TABLE_NODE_NAMES, TABLE_NODES,
+    edge_key, edge_order_key,
 };
 
 /// A set of graph mutations committed as one atomic transaction.
@@ -34,6 +34,7 @@ use super::schema::{
 pub struct WriteBatch {
     nodes: BTreeMap<SymbolUri, CodeEntityNode>,
     edges: BTreeMap<String, CodeEdge>,
+    removed_edges: BTreeSet<String>,
     removed_nodes: BTreeSet<SymbolUri>,
     removed_files: BTreeSet<String>,
     meta: BTreeMap<String, String>,
@@ -57,6 +58,11 @@ impl WriteBatch {
     pub fn put_edge(&mut self, edge: CodeEdge) {
         let key = edge_key(edge.source_uri(), edge.target_uri(), edge.kind());
         self.edges.insert(key, edge);
+    }
+
+    /// Remove an obsolete relationship even if both endpoint nodes survive.
+    pub(crate) fn remove_edge(&mut self, key: String) {
+        self.removed_edges.insert(key);
     }
 
     /// Remove one node. A pending insert of the same URI is discarded.
@@ -116,6 +122,7 @@ impl WriteBatch {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
             && self.edges.is_empty()
+            && self.removed_edges.is_empty()
             && self.removed_nodes.is_empty()
             && self.removed_files.is_empty()
             && self.meta.is_empty()
@@ -177,8 +184,13 @@ pub(crate) fn apply(db: &Database, batch: &WriteBatch) -> Result<WriteReport, St
             affected_files.insert(parsed.file_path);
         }
     }
+    let mut incoming: BTreeMap<&str, Vec<SymbolUri>> = BTreeMap::new();
     for node in batch.nodes.values() {
         affected_files.insert(node.file_path().to_string());
+        incoming
+            .entry(node.file_path())
+            .or_default()
+            .push(node.uri().clone());
     }
 
     {
@@ -199,14 +211,14 @@ pub(crate) fn apply(db: &Database, batch: &WriteBatch) -> Result<WriteReport, St
     }
 
     // Remove edges incident to deleted nodes via the source/target indices.
-    if !removed_uris.is_empty() {
+    if !removed_uris.is_empty() || !batch.removed_edges.is_empty() {
         let mut edge_table = transaction.open_table(TABLE_EDGES)?;
         let mut node_edge_table = transaction.open_table(TABLE_NODE_EDGES)?;
         let mut source_table = transaction.open_table(TABLE_EDGE_SOURCES)?;
         let mut target_table = transaction.open_table(TABLE_EDGE_TARGETS)?;
         let mut file_table = transaction.open_table(TABLE_EDGE_FILES)?;
         let mut order_table = transaction.open_table(TABLE_EDGE_ORDER)?;
-        let mut stale = BTreeSet::new();
+        let mut stale = batch.removed_edges.clone();
         for uri in &removed_uris {
             for entry in source_table.range((uri.as_str(), "")..)? {
                 let (key, _) = entry?;
@@ -244,8 +256,7 @@ pub(crate) fn apply(db: &Database, batch: &WriteBatch) -> Result<WriteReport, St
                 let _ = node_edge_table.remove((target.as_str(), key.as_str()))?;
                 let _ = source_table.remove((source.as_str(), key.as_str()))?;
                 let _ = target_table.remove((target.as_str(), key.as_str()))?;
-                let _ = order_table
-                    .remove(edge_order_key(source, edge.kind(), target).as_str())?;
+                let _ = order_table.remove(edge_order_key(source, edge.kind(), target).as_str())?;
                 for uri in [source, target] {
                     if let Ok(parsed) = uri.parse() {
                         let _ = file_table.remove((parsed.file_path.as_str(), key.as_str()))?;
@@ -317,13 +328,9 @@ pub(crate) fn apply(db: &Database, batch: &WriteBatch) -> Result<WriteReport, St
             };
 
             nodes.retain(|uri| !removed_uris.contains(uri));
-            nodes.extend(
-                batch
-                    .nodes
-                    .values()
-                    .filter(|node| node.file_path() == file_path)
-                    .map(|node| node.uri().clone()),
-            );
+            if let Some(added) = incoming.remove(file_path.as_str()) {
+                nodes.extend(added);
+            }
 
             if nodes.is_empty() {
                 file_table.remove(file_path.as_str())?;

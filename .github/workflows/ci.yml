@@ -1,0 +1,114 @@
+name: Release checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      previous:
+        description: Previous compatible Rusty tag or commit for the upgrade check
+        required: true
+        default: "2545256c9c52fe97b752990f144b0f8134ccb069"
+        type: string
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  test:
+    name: ${{ matrix.suite }} / ${{ matrix.rust }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["1.88.0", stable]
+        suite: [default, graph-disabled, kg]
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Select compiler
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc -Vv
+          cargo -V
+      - name: Test Rusty
+        if: matrix.suite == 'default'
+        run: cargo test --locked --no-fail-fast
+      - name: Test Rusty without the graph
+        if: matrix.suite == 'graph-disabled'
+        run: cargo test --locked --no-fail-fast --no-default-features
+      - name: Test standalone KG including README doctests
+        if: matrix.suite == 'kg'
+        run: cargo test --locked --no-fail-fast --manifest-path kg/Cargo.toml
+      - name: Exercise Criterion fixtures
+        if: matrix.suite == 'kg' && matrix.rust == 'stable'
+        run: cargo test --locked --manifest-path kg/Cargo.toml --bench indexing --bench query
+      - name: Verify standalone package and license files
+        if: matrix.suite == 'kg' && matrix.rust == '1.88.0'
+        run: |
+          cargo package --locked --manifest-path kg/Cargo.toml
+          cargo package --locked --manifest-path kg/Cargo.toml --list > "$RUNNER_TEMP/files"
+          for file in README.md LICENSE-APACHE LICENSE-MIT Cargo.lock; do
+            grep -Fx "$file" "$RUNNER_TEMP/files"
+          done
+
+  smoke:
+    name: Locked installs, examples and benchmark parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install release binaries
+        run: |
+          cargo +stable install --path . --locked --root "$RUNNER_TEMP/tools"
+          cargo +stable install --path kg --locked --root "$RUNNER_TEMP/tools"
+      - name: Run documented commands
+        run: |
+          python3 scripts/check_examples.py \
+            --rusty-dir "$RUNNER_TEMP/tools/bin" --kg-dir "$RUNNER_TEMP/tools/bin"
+      - name: Check outputs without a shared-runner latency threshold
+        run: |
+          rusty="$RUNNER_TEMP/tools/bin/rusty"
+          python3 benchmarks/diff/run_benchmark.py --rusty "$rusty" \
+            --repeats 1 --json-out "$RUNNER_TEMP/diff.json"
+          "$rusty" graph bench --files 24 --functions 4 --iterations 1 --warmup 0 \
+            --save-baseline "$RUNNER_TEMP/graph.json"
+      - name: Check out the previous source
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || inputs.previous }}
+          path: previous
+      - name: Upgrade a repository and graph from the previous build
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        run: |
+          cargo +stable build --release --locked --manifest-path previous/Cargo.toml --bin rusty
+          python3 scripts/check_upgrade.py previous/target/release/rusty "$RUNNER_TEMP/tools/bin/rusty"
+
+  dependencies:
+    name: Both lockfiles / RustSec, yanks and sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - run: cargo +stable install --locked cargo-audit@0.23.0 cargo-deny@0.22.3
+      - run: cargo audit --deny yanked --file Cargo.lock
+      - run: cargo audit --deny yanked --file kg/Cargo.lock
+      - run: cargo deny --locked --all-features --config deny.toml check advisories sources
+      - run: cargo deny --locked --all-features --config deny.toml --manifest-path kg/Cargo.toml check advisories sources

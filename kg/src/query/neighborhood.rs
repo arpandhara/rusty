@@ -86,6 +86,9 @@ pub(crate) fn build_source<S: QuerySource>(
     let max_nodes = opts
         .max_nodes
         .clamp(1, node_cap.min(HARD_MAX_NEIGHBORHOOD_NODES));
+    if roots.len() > max_nodes {
+        return Err(QueryError::BudgetExceeded("neighborhood roots"));
+    }
 
     let allowed = allowed_edges(opts.edge_kinds.as_deref());
     let mut visited: HashMap<SymbolUri, usize> = HashMap::new();
@@ -209,7 +212,7 @@ pub(crate) fn build_source<S: QuerySource>(
         root: root_refs
             .first()
             .cloned()
-            .expect("a neighborhood always has at least one root"),
+            .ok_or_else(|| QueryError::Storage("missing neighborhood root".into()))?,
         roots: root_refs,
         nodes,
         edges,

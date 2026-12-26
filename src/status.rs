@@ -46,11 +46,12 @@ pub fn check_status(repo_path: &Path, include_ignored: bool) -> Result<()> {
     }
 
     // Show detached HEAD notice if applicable.
-    let head_path = repo_path.join("HEAD");
+    let head_path = crate::path_check::safe_join(repo_path, "HEAD")?;
     if head_path.exists() {
-        let head_content = fs::read_to_string(&head_path).unwrap_or_default();
+        let head_content = fs::read_to_string(&head_path)?;
         let head_content = head_content.trim();
         if !head_content.starts_with("ref: ") && !head_content.is_empty() {
+            crate::path_check::validate_object_hash(head_content)?;
             println!(
                 "HEAD detached at {}",
                 &head_content[..8.min(head_content.len())]
@@ -183,7 +184,7 @@ pub fn collect_status(repo_path: &Path, include_ignored: bool) -> Result<StatusR
     // 3. Unstaged changes: Index vs Working Tree. Tracked files are checked
     // directly from the index, so ignored tracked files are never skipped.
     for (path, entry) in &index.entries {
-        let disk_path = repo_root.join(path);
+        let disk_path = crate::path_check::safe_join(&repo_root, path)?;
         if !disk_path.is_file() {
             report.unstaged_deleted.push(path.clone());
             continue;

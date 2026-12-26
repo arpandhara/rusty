@@ -241,11 +241,23 @@ mod imp {
     ///
     /// Degrades silently when the graph is absent, stale, or the symbol cannot
     /// be resolved; semantic line data is still useful on its own.
-    pub fn attach_callers(repo_path: &Path, files: &mut [FileDiff]) {
-        let Some((_, Some(engine))) = crate::codegraph::status_report(repo_path).ok().flatten()
+    pub fn attach_callers(repo_path: &Path, base_tree: &str, files: &mut [FileDiff]) {
+        let Some((status, Some(engine))) =
+            crate::codegraph::status_report(repo_path).ok().flatten()
         else {
             return;
         };
+        // Callers describe the pre-change tree. Never substitute today's
+        // callers for an unrelated historical base or a partial snapshot.
+        if status.stale
+            || !status
+                .last_commit
+                .as_deref()
+                .and_then(|id| crate::commit::get_commit(repo_path, id).ok())
+                .is_some_and(|commit| commit.tree == base_tree)
+        {
+            return;
+        }
         let query = engine.query();
         let opts = BlastRadiusOptions {
             max_depth: 1,
@@ -321,7 +333,7 @@ mod imp {
         None
     }
 
-    pub fn attach_callers(_repo_path: &Path, _files: &mut [FileDiff]) {}
+    pub fn attach_callers(_repo_path: &Path, _base_tree: &str, _files: &mut [FileDiff]) {}
 }
 
 #[allow(unused_imports)]

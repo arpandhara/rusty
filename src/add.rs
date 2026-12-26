@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 pub fn add_file(file_path: &Path, repo_path: &Path, force: bool) -> Result<()> {
+    let _guard = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Stage)?;
     let repo_root = repo_path
         .parent()
         .context("Invalid repository path")?
@@ -57,16 +58,19 @@ pub fn add_file(file_path: &Path, repo_path: &Path, force: bool) -> Result<()> {
             let mut candidates: BTreeSet<String> =
                 ignore.discover(&canonical_target)?.into_iter().collect();
             for path in index.entries.keys() {
-                if in_scope(path, &rel_dir) && repo_root.join(path).is_file() {
+                if in_scope(path, &rel_dir)
+                    && crate::path_check::safe_join(&repo_root, path)?.is_file()
+                {
                     candidates.insert(path.clone());
                 }
             }
 
             for rel_path in candidates {
-                let canonical = match repo_root.join(&rel_path).canonicalize() {
-                    Ok(path) if path.starts_with(&repo_root) => path,
-                    _ => continue,
-                };
+                let canonical =
+                    match crate::path_check::safe_join(&repo_root, &rel_path)?.canonicalize() {
+                        Ok(path) if path.starts_with(&repo_root) => path,
+                        _ => continue,
+                    };
                 let blob_hash = objects::hash_objects(&canonical, repo_path)?;
                 index.add(rel_path.clone(), blob_hash);
 
@@ -83,7 +87,9 @@ pub fn add_file(file_path: &Path, repo_path: &Path, force: bool) -> Result<()> {
             // longer exist on disk.
             let mut to_remove = Vec::new();
             for path in index.entries.keys() {
-                if in_scope(path, &rel_dir) && !repo_root.join(path).exists() {
+                if in_scope(path, &rel_dir)
+                    && !crate::path_check::safe_join(&repo_root, path)?.try_exists()?
+                {
                     to_remove.push(path.clone());
                 }
             }
@@ -143,7 +149,12 @@ pub fn add_file(file_path: &Path, repo_path: &Path, force: bool) -> Result<()> {
             }
         };
 
-        if index.contains(&rel_candidate) {
+        crate::path_check::validate_worktree_path(&rel_candidate)?;
+        if index.contains(&rel_candidate)
+            || merge_state
+                .as_ref()
+                .is_some_and(|s| s.conflicts.iter().any(|c| c.path == rel_candidate))
+        {
             index.remove(&rel_candidate);
 
             // Staging a deletion resolves the conflict for that path.
@@ -158,12 +169,12 @@ pub fn add_file(file_path: &Path, repo_path: &Path, force: bool) -> Result<()> {
         }
     }
 
-    index.save(repo_path)?;
-
-    // Persist updated MERGE_STATE.
+    let mut tx = crate::state::transaction::Transaction::new(repo_path, "add");
+    tx.index(&index)?;
     if let Some(ref state) = merge_state {
-        state.save(repo_path)?;
+        tx.json("MERGE_STATE", state)?;
     }
+    tx.commit()?;
 
     if added_count == 0 {
         println!("Nothing added");

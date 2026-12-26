@@ -13,9 +13,7 @@ use crate::model::{CodeEdge, EdgeKind};
 use crate::storage::{GraphStore, StorageError};
 
 use super::serializers;
-use super::{
-    OutputFormat, RenderOptions, SubgraphEdge, SymbolRef, short_symbol_id,
-};
+use super::{OutputFormat, RenderOptions, SubgraphEdge, SymbolRef, short_symbol_id};
 
 /// Options for a whole-graph export.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,31 +215,34 @@ pub fn stream_to_writer<W: Write>(
     let max_nodes = opts.max_nodes.max(1);
     let max_edges = opts.max_edges.max(1);
 
-    let mut included = HashSet::with_capacity(max_nodes.min(total_nodes));
-    store.for_each_node(|node| {
-        if included.len() >= max_nodes {
-            return Ok(false);
-        }
-        included.insert(node.uri().as_str().to_string());
-        Ok(true)
-    })?;
-    let emitted_nodes = included.len();
+    let emitted_nodes = max_nodes.min(total_nodes);
     let truncated_nodes = emitted_nodes < total_nodes;
-
-    let mut emitted_edges = 0usize;
-    let mut truncated_edges = false;
-    store.for_each_edge_ordered(|edge| {
-        if !edge_allowed(&edge, opts, &included) {
-            return Ok(true);
-        }
-        if emitted_edges >= max_edges {
-            truncated_edges = true;
-            return Ok(false);
-        }
-        emitted_edges += 1;
-        Ok(true)
-    })?;
-    let truncated = truncated_nodes || truncated_edges;
+    // The store enforces edge endpoints at write time. Full exports can use
+    // table lengths directly; only a node prefix needs membership checks.
+    let included = if truncated_nodes {
+        let mut prefix = HashSet::with_capacity(emitted_nodes);
+        store.for_each_node(|node| {
+            prefix.insert(node.uri().as_str().to_string());
+            Ok(prefix.len() < emitted_nodes)
+        })?;
+        Some(prefix)
+    } else {
+        None
+    };
+    let eligible = if truncated_nodes || opts.edge_kinds.is_some() {
+        let mut count = 0;
+        store.for_each_edge_ordered(|edge| {
+            if edge_allowed(&edge, opts, included.as_ref()) {
+                count += 1;
+            }
+            Ok(count <= max_edges)
+        })?;
+        count
+    } else {
+        total_edges
+    };
+    let emitted_edges = eligible.min(max_edges);
+    let truncated = truncated_nodes || eligible > max_edges;
 
     let byte_limit = if format == OutputFormat::Json {
         usize::MAX
@@ -362,7 +363,7 @@ pub fn stream_to_writer<W: Write>(
     let mut edge_position = 0usize;
     let mut first_json_edge = true;
     store.for_each_edge_ordered(|edge| {
-        if !edge_allowed(&edge, opts, &included) {
+        if !edge_allowed(&edge, opts, included.as_ref()) {
             return Ok(true);
         }
         if edge_position >= emitted_edges {
@@ -420,13 +421,9 @@ pub fn stream_to_writer<W: Write>(
             OutputFormat::Markdown => {
                 sink.line(format_args!(
                     "| `{}` | {} | `{}` |",
-                    serializers::escape_markdown(&serializers::short_uri(
-                        &subgraph.source_uri
-                    )),
+                    serializers::escape_markdown(&serializers::short_uri(&subgraph.source_uri)),
                     subgraph.kind.as_str(),
-                    serializers::escape_markdown(&serializers::short_uri(
-                        &subgraph.target_uri
-                    ))
+                    serializers::escape_markdown(&serializers::short_uri(&subgraph.target_uri))
                 ))?;
             }
         }
@@ -456,9 +453,7 @@ pub fn stream_to_writer<W: Write>(
         }
         OutputFormat::Dot => sink.line(format_args!("}}"))?,
         OutputFormat::Compact if truncated => sink.line(format_args!("[truncated]"))?,
-        OutputFormat::Compact
-        | OutputFormat::LlmCompact
-        | OutputFormat::Mermaid => {}
+        OutputFormat::Compact | OutputFormat::LlmCompact | OutputFormat::Mermaid => {}
     }
 
     sink.finish()?;
@@ -483,12 +478,8 @@ fn write_export_header<W: Write>(
     match format {
         OutputFormat::Compact => {
             sink.line(format_args!("EXPORT: {repo}"))?;
-            sink.line(format_args!(
-                "NODES: {emitted_nodes} (total {total_nodes})"
-            ))?;
-            sink.line(format_args!(
-                "EDGES: {emitted_edges} (total {total_edges})"
-            ))?;
+            sink.line(format_args!("NODES: {emitted_nodes} (total {total_nodes})"))?;
+            sink.line(format_args!("EDGES: {emitted_edges} (total {total_edges})"))?;
         }
         OutputFormat::LlmCompact => {
             sink.line(format_args!(
@@ -502,12 +493,8 @@ fn write_export_header<W: Write>(
             ))?;
             sink.line(format_args!("| Metric | Emitted | Total |"))?;
             sink.line(format_args!("|---|---:|---:|"))?;
-            sink.line(format_args!(
-                "| Nodes | {emitted_nodes} | {total_nodes} |"
-            ))?;
-            sink.line(format_args!(
-                "| Edges | {emitted_edges} | {total_edges} |"
-            ))?;
+            sink.line(format_args!("| Nodes | {emitted_nodes} | {total_nodes} |"))?;
+            sink.line(format_args!("| Edges | {emitted_edges} | {total_edges} |"))?;
             sink.line(format_args!("\n## Nodes ({emitted_nodes})\n"))?;
             sink.line(format_args!("| Symbol | Kind | File | Line |"))?;
             sink.line(format_args!("|---|---|---|---:|"))?;
@@ -522,13 +509,15 @@ fn write_export_header<W: Write>(
     Ok(())
 }
 
-fn edge_allowed(edge: &CodeEdge, opts: &ExportOptions, included: &HashSet<String>) -> bool {
+fn edge_allowed(edge: &CodeEdge, opts: &ExportOptions, included: Option<&HashSet<String>>) -> bool {
     if let Some(allowed) = opts.edge_kinds.as_deref()
         && !allowed.contains(&edge.kind())
     {
         return false;
     }
-    included.contains(edge.source_uri().as_str()) && included.contains(edge.target_uri().as_str())
+    included.is_none_or(|nodes| {
+        nodes.contains(edge.source_uri().as_str()) && nodes.contains(edge.target_uri().as_str())
+    })
 }
 
 fn write_json_header<W: Write>(sink: &mut Sink<'_, W>, repo: &str) -> std::io::Result<()> {
@@ -606,8 +595,7 @@ impl<'a, W: Write> Sink<'a, W> {
 
     fn line(&mut self, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
         let mut text = String::new();
-        std::fmt::write(&mut text, args)
-            .expect("writing formatted text into a String cannot fail");
+        std::fmt::write(&mut text, args).expect("writing formatted text into a String cannot fail");
         text.push('\n');
         self.write_str(&text)
     }
@@ -742,7 +730,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let report = query.export(opts.clone());
+        let report = query.export(opts.clone()).unwrap();
 
         for format in [
             OutputFormat::Json,
@@ -752,8 +740,8 @@ mod tests {
             OutputFormat::Mermaid,
             OutputFormat::Markdown,
         ] {
-            let expected = crate::query::QueryOutput::Export(&report)
-                .render(format, render.clone());
+            let expected =
+                crate::query::QueryOutput::Export(&report).render(format, render.clone());
             let mut out = Vec::new();
             let summary =
                 stream_to_writer(&store, &f.repo, opts, format, render, &mut out).unwrap();

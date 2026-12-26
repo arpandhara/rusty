@@ -9,6 +9,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
+#[cfg(test)]
 use crate::tree::load_tree_files;
 
 /// Paths that differ between two trees.
@@ -34,6 +35,7 @@ impl TreeDiff {
         all
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.modified.is_empty() && self.deleted.is_empty()
     }
@@ -67,6 +69,7 @@ pub fn diff_tree_maps(
 }
 
 /// Diff two committed trees.
+#[cfg(test)]
 pub fn diff_trees(repo_path: &Path, old_tree: Option<&str>, new_tree: &str) -> Result<TreeDiff> {
     let new_files = load_tree_files(repo_path, new_tree)?;
     let old_files = match old_tree {
@@ -77,134 +80,69 @@ pub fn diff_trees(repo_path: &Path, old_tree: Option<&str>, new_tree: &str) -> R
     Ok(diff_tree_maps(&old_files, &new_files))
 }
 
-/// Pick the best diff base for the next hook.
-///
-/// Prefer the commit the graph actually indexed (`last_commit`) over the
-/// operation's natural parent. A failed hook does not advance the cursor, so
-/// the next operation catches up instead of leaving a permanent hole.
-#[cfg(feature = "knowledge-graph")]
-pub fn graph_base_tree(
-    engine: &kg::Engine,
-    repo_path: &Path,
-    fallback: Option<&str>,
-) -> Option<String> {
-    if let Ok(Some(commit)) = engine.store().last_commit()
-        && let Ok(commit) = crate::commit::get_commit(repo_path, &commit)
-    {
-        return Some(commit.tree);
-    }
-    fallback.map(str::to_string)
-}
-
-/// Result of converting a [`TreeDiff`] into [`kg::FileChange`] items.
-#[cfg(feature = "knowledge-graph")]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HookChangeSet {
-    pub changes: Vec<kg::FileChange>,
-    pub skipped_non_utf8: Vec<String>,
-}
-
-/// Convert a `TreeDiff` into structured `kg::FileChange` items backed by
-/// committed blob contents from `new_tree` (never reading the working tree).
-#[cfg(all(test, feature = "knowledge-graph"))]
-pub fn build_hook_changes(
-    engine: &kg::Engine,
-    repo_path: &Path,
-    diff: &TreeDiff,
-    new_tree: &str,
-) -> Result<HookChangeSet> {
-    let new_files = load_tree_files(repo_path, new_tree)?;
-    build_hook_changes_from_files(engine, repo_path, diff, new_tree, &new_files)
-}
-
-/// Variant of [`build_hook_changes`] that reuses an already-loaded `new_files` map.
-#[cfg(feature = "knowledge-graph")]
-pub fn build_hook_changes_from_files(
-    engine: &kg::Engine,
-    repo_path: &Path,
-    diff: &TreeDiff,
-    new_tree: &str,
-    new_files: &BTreeMap<String, String>,
-) -> Result<HookChangeSet> {
-    let mut changes =
-        Vec::with_capacity(diff.added.len() + diff.modified.len() + diff.deleted.len());
-    let mut skipped_non_utf8 = Vec::new();
-
-    for path in &diff.deleted {
-        changes.push(kg::FileChange::deleted(path));
-    }
-
-    for path in &diff.added {
-        if !engine.supports_path(path) {
-            changes.push(kg::FileChange::added_with_content(path, ""));
-            continue;
-        }
-        let blob_hash = new_files.get(path).ok_or_else(|| {
-            anyhow::anyhow!("missing blob for added path '{path}' in tree {new_tree}")
-        })?;
-        let bytes = crate::state::worktree::read_blob(repo_path, blob_hash)?;
-        let Ok(content) = String::from_utf8(bytes) else {
-            skipped_non_utf8.push(path.clone());
+/// Derive the source set from the target tree, including its ignore files.
+/// Dirty worktree rules, nested checkouts and untracked files are not inputs.
+pub(super) fn committed_manifest(
+    repo: &Path,
+    config: &super::config::KgConfig,
+    files: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let registry = kg::LanguageRegistry::new()?;
+    let root = super::repo_root(repo);
+    let store = config.engine_config().resolve_store_dir(root);
+    let mut rules = BTreeMap::new();
+    for (path, hash) in files {
+        let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        changes.push(kg::FileChange::added_with_content(path, content));
-    }
-
-    for path in &diff.modified {
-        if !engine.supports_path(path) {
-            changes.push(kg::FileChange::modified(path));
+        if name != ".gitignore"
+            && name != ".ignore"
+            && !config.ignore_files.iter().any(|s| s == name)
+        {
             continue;
         }
-        let blob_hash = new_files.get(path).ok_or_else(|| {
-            anyhow::anyhow!("missing blob for modified path '{path}' in tree {new_tree}")
-        })?;
-        let bytes = crate::state::worktree::read_blob(repo_path, blob_hash)?;
-        let Ok(content) = String::from_utf8(bytes) else {
-            skipped_non_utf8.push(path.clone());
-            continue;
-        };
-        changes.push(kg::FileChange::modified_with_content(path, content));
+        let dir = Path::new(path).parent().unwrap_or(Path::new(""));
+        let builder = rules
+            .entry(dir)
+            .or_insert_with(|| ignore::gitignore::GitignoreBuilder::new(root.join(dir)));
+        let bytes = crate::state::worktree::read_blob(repo, hash)?;
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            builder.add_line(Some(root.join(path)), line)?;
+        }
     }
-
-    Ok(HookChangeSet {
-        changes,
-        skipped_non_utf8,
-    })
+    let rules = rules
+        .into_iter()
+        .map(|(dir, b)| Ok((dir, b.build()?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut target = BTreeMap::new();
+    for (path, hash) in files {
+        let rel = Path::new(path);
+        if registry.adapter_for_path(path).is_none()
+            || root.join(rel).starts_with(&store)
+            || path
+                .split('/')
+                .any(|part| kg::engine::SKIPPED_DIRECTORIES.contains(&part))
+        {
+            continue;
+        }
+        let ignored = rel
+            .ancestors()
+            .skip(1)
+            .filter_map(|dir| rules.get(dir))
+            .find_map(|matcher| {
+                let result = matcher.matched_path_or_any_parents(root.join(rel), false);
+                (!result.is_none()).then(|| result.is_ignore())
+            })
+            .unwrap_or(false);
+        if !ignored {
+            target.insert(path.clone(), hash.clone());
+        }
+    }
+    Ok(target)
 }
 
-/// Compare the engine's stored file hashes with the committed tree.
-///
-/// Only files the engine would index are compared; unsupported files are
-/// ignored. Also verifies that the store does not contain extra indexed files
-/// absent from `tree_hash`.
-#[cfg(all(test, feature = "knowledge-graph"))]
-pub fn verify_tree_manifest(
-    engine: &kg::Engine,
-    repo_path: &Path,
-    tree_hash: &str,
-) -> Result<bool> {
-    let tree_files = load_tree_files(repo_path, tree_hash)?;
-    verify_tree_manifest_from_files(engine, &tree_files)
-}
-
-/// Variant of [`verify_tree_manifest`] that reuses an already-loaded `tree_files` map.
-#[cfg(feature = "knowledge-graph")]
-pub fn verify_tree_manifest_from_files(
-    engine: &kg::Engine,
-    tree_files: &BTreeMap<String, String>,
-) -> Result<bool> {
-    let mut supported_count = 0usize;
-    for (path, blob_hash) in tree_files {
-        if !engine.supports_path(path) || engine.is_ignored(path) {
-            continue;
-        }
-        supported_count += 1;
-        match engine.stored_hash(path)? {
-            Some(stored) if stored == *blob_hash => {}
-            _ => return Ok(false),
-        }
-    }
-    Ok(engine.stats()?.total_files == supported_count)
+pub(super) fn committed_source(repo: &Path, hash: &str) -> Result<Option<String>> {
+    Ok(String::from_utf8(crate::state::worktree::read_blob(repo, hash)?).ok())
 }
 
 #[cfg(test)]
@@ -220,7 +158,7 @@ mod tests {
             .iter()
             .map(|(name, hash)| TreeEntry {
                 name: (*name).to_string(),
-                object_hash: (*hash).to_string(),
+                object_hash: crate::objects::hash_bytes(hash.as_bytes()),
                 object_type: "blob".to_string(),
             })
             .collect();
@@ -315,12 +253,18 @@ mod tests {
 
         let config = super::super::config::KgConfig::default();
         let mut engine = kg::Engine::open_with_config(dir.path(), config.engine_config()).unwrap();
-        assert!(verify_tree_manifest(&engine, &repo_path, &commit.tree).unwrap());
+        let manifest = committed_manifest(
+            &repo_path,
+            &super::super::config::KgConfig::default(),
+            &load_tree_files(&repo_path, &commit.tree).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(engine.store().replayable_manifest().unwrap(), manifest);
 
         // Drift the store content relative to the committed tree.
         fs::write(&file, "pub fn drifted() {}\n").unwrap();
         engine.update_file("lib.rs").unwrap();
-        assert!(!verify_tree_manifest(&engine, &repo_path, &commit.tree).unwrap());
+        assert_ne!(engine.store().replayable_manifest().unwrap(), manifest);
     }
 
     #[cfg(feature = "knowledge-graph")]
@@ -357,13 +301,16 @@ mod tests {
         )
         .unwrap();
 
-        let diff = diff_trees(&repo_path, None, &tree_hash).unwrap();
-        let config = super::super::config::KgConfig::default();
-        let engine = kg::Engine::open_with_config(dir.path(), config.engine_config()).unwrap();
-        let change_set = build_hook_changes(&engine, &repo_path, &diff, &tree_hash).unwrap();
-
-        assert_eq!(change_set.skipped_non_utf8, vec!["bad.rs".to_string()]);
-        assert_eq!(change_set.changes.len(), 1);
-        assert_eq!(change_set.changes[0].path, "good.rs");
+        let files = load_tree_files(&repo_path, &tree_hash).unwrap();
+        assert!(
+            committed_source(&repo_path, &files["good.rs"])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            committed_source(&repo_path, &files["bad.rs"])
+                .unwrap()
+                .is_none()
+        );
     }
 }

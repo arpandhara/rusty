@@ -53,16 +53,19 @@ fn incremental(c: &mut Criterion) {
     engine.index_repository().expect("initial index");
 
     let file = "src/rust/mod_0.rs";
-    let mut counter = 0u64;
+    let original = std::fs::read_to_string(repo.path().join(file)).unwrap();
+    assert_eq!(original.matches("pub fn ").count(), 25);
+    let edited = original.replacen("    0\n", "    1\n", 1);
+    assert_ne!(original, edited);
+    let mut use_edited = false;
 
     let mut group = c.benchmark_group("incremental");
     group.sample_size(50);
 
     group.bench_function("one_function_body_changed", |b| {
         b.iter(|| {
-            counter = counter.wrapping_add(1);
-            let source =
-                format!("pub fn fn_0_0() -> u32 {{\n    // revision {counter}\n    0\n}}\n");
+            use_edited = !use_edited;
+            let source = if use_edited { &edited } else { &original };
             std::fs::write(repo.path().join(file), source).expect("write changed file");
             black_box(engine.update_file(file).expect("incremental update"))
         });

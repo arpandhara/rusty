@@ -18,10 +18,8 @@
 //!    [`safe_join`], which verifies the final path stays inside the
 //!    repository root and passes through no symlink on the way down.
 //!
-//! Locally produced values (CLI arguments, paths derived from canonicalized
-//! files on disk, index keys built by `add`) are *not* treated as remote
-//! data: the user already controls their own machine. Keeping the trust
-//! boundary explicit is the point of this module.
+//! The same restrictions apply to local refs, index entries and persisted
+//! recovery metadata. A local path may have originated on a remote server.
 
 use anyhow::{Result, bail};
 use std::fs;
@@ -108,6 +106,17 @@ pub fn validate_rel_path(path: &str) -> Result<()> {
     validate_ref_path(path)
 }
 
+pub fn validate_worktree_path(path: &str) -> Result<()> {
+    validate_rel_path(path)?;
+    if path
+        .split('/')
+        .any(|p| p.eq_ignore_ascii_case(".rusty") || p.eq_ignore_ascii_case(".git"))
+    {
+        bail!("unsafe path \"{path}\": targets repository metadata (.rusty or .git)");
+    }
+    Ok(())
+}
+
 /// Validate an object hash that will be used as a file name under `.rusty/objects`.
 ///
 /// The hash in a download response is remote-supplied and becomes a path, so
@@ -141,20 +150,7 @@ pub fn validate_object_hash(hash: &str) -> Result<()> {
 /// normally pass the canonicalized root. This function does NOT create
 /// directories — it only computes and validates the path.
 pub fn safe_join(repo_root: &Path, rel: &str) -> Result<PathBuf> {
-    validate_rel_path(rel)?;
-
-    // Repository metadata is never a valid worktree destination, even when the
-    // path is lexically inside the root. This prevents a hostile tree object
-    // from replacing `.rusty/index` or `.git/config`.
-    if rel
-        .split('/')
-        .any(|component| component == ".rusty" || component == ".git")
-    {
-        bail!(
-            "unsafe path \"{}\": targets repository metadata (.rusty or .git)",
-            rel
-        );
-    }
+    validate_worktree_path(rel)?;
 
     let canonical_root = repo_root
         .canonicalize()
@@ -178,10 +174,20 @@ pub fn safe_join(repo_root: &Path, rel: &str) -> Result<PathBuf> {
     for part in rel.split('/') {
         current = current.join(part);
 
-        if let Ok(meta) = fs::symlink_metadata(&current) {
-            if meta.file_type().is_symlink() {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
                 bail!("unsafe path \"{}\": traverses a symlink", joined.display());
             }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
 

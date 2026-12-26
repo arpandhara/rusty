@@ -31,19 +31,19 @@ use crate::objects;
 use crate::path_check::{safe_join, validate_object_hash};
 use crate::state::Repository;
 use crate::state::index::write_bytes_atomic;
-use crate::state::worktree::{
-    prune_empty_parents, read_blob, remove_worktree_path, write_blob_to_worktree,
-};
+use crate::state::lock::{Mutation, begin};
+use crate::state::transaction::Transaction;
+use crate::state::worktree::read_blob;
 use crate::tree::load_tree_files;
 
 const STASH_SCHEMA_VERSION: u32 = 1;
 const STASH_FILE: &str = "stashes.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StashStore {
+pub(crate) struct StashStore {
     schema_version: u32,
     #[serde(default)]
-    stashes: Vec<StashEntry>,
+    pub(crate) stashes: Vec<StashEntry>,
 }
 
 impl Default for StashStore {
@@ -56,18 +56,18 @@ impl Default for StashStore {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StashEntry {
+pub(crate) struct StashEntry {
     message: String,
     #[serde(default)]
     branch: Option<String>,
     #[serde(default)]
-    base_commit: Option<String>,
+    pub(crate) base_commit: Option<String>,
     #[serde(default)]
     created_at_unix_secs: u64,
     #[serde(default)]
-    index_files: BTreeMap<String, String>,
+    pub(crate) index_files: BTreeMap<String, String>,
     #[serde(default)]
-    worktree_files: BTreeMap<String, String>,
+    pub(crate) worktree_files: BTreeMap<String, String>,
 }
 
 fn stash_store_path(repo_path: &Path) -> std::path::PathBuf {
@@ -75,7 +75,7 @@ fn stash_store_path(repo_path: &Path) -> std::path::PathBuf {
 }
 
 fn load_store(repo_path: &Path) -> Result<StashStore> {
-    let path = stash_store_path(repo_path);
+    let path = safe_join(repo_path, STASH_FILE)?;
     let data = match fs::read(&path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StashStore::default()),
@@ -85,18 +85,29 @@ fn load_store(repo_path: &Path) -> Result<StashStore> {
         }
     };
 
-    let store: StashStore = serde_json::from_slice(&data)
-        .with_context(|| format!("Failed to parse stash list '{}'", path.display()))?;
+    parse_store(&data).with_context(|| format!("Failed to parse stash list '{}'", path.display()))
+}
+
+pub(crate) fn parse_store(data: &[u8]) -> Result<StashStore> {
+    let store: StashStore = serde_json::from_slice(data)?;
 
     if store.schema_version != STASH_SCHEMA_VERSION {
         bail!(
-            "Unsupported stash list schema {} in '{}' (expected {})",
+            "Unsupported stash list schema {} (expected {})",
             store.schema_version,
-            path.display(),
             STASH_SCHEMA_VERSION
         );
     }
 
+    for entry in &store.stashes {
+        if let Some(hash) = &entry.base_commit {
+            validate_object_hash(hash)?;
+        }
+        for (path, hash) in entry.index_files.iter().chain(&entry.worktree_files) {
+            crate::path_check::validate_worktree_path(path)?;
+            validate_object_hash(hash)?;
+        }
+    }
     Ok(store)
 }
 
@@ -116,15 +127,7 @@ fn head_files(repo_path: &Path, base_commit: Option<&str>) -> Result<BTreeMap<St
 }
 
 fn store_blob(repo_path: &Path, bytes: &[u8]) -> Result<String> {
-    let hash = objects::hash_bytes(bytes);
-    let blobs_dir = repo_path.join("objects").join("blobs");
-    fs::create_dir_all(&blobs_dir)
-        .with_context(|| format!("Failed to create '{}'", blobs_dir.display()))?;
-    let blob_path = blobs_dir.join(&hash);
-    if !blob_path.is_file() {
-        write_bytes_atomic(&blob_path, bytes)?;
-    }
-    Ok(hash)
+    objects::publish(repo_path, "blobs", bytes)
 }
 
 /// Capture tracked working-tree files into the blob store.
@@ -216,11 +219,14 @@ fn push_stash(repo_path: &Path, custom_message: Option<&str>) -> Result<()> {
 
     let repo = Repository::from_path(repo_path)?;
     let repo_path = repo.rusty_dir.as_path();
-    let _lock = repo.lock()?;
+    let _lock = begin(repo_path, Mutation::Normal)?;
 
     let head_commit = repo.head_commit()?;
     let head = head_files(repo_path, head_commit.as_deref())?;
     let index = Index::load(repo_path)?;
+    for item in index.entries.values() {
+        objects::verify(repo_path, "blobs", &item.blob_hash)?;
+    }
     let index_files: BTreeMap<String, String> = index
         .entries
         .iter()
@@ -258,42 +264,12 @@ fn push_stash(repo_path: &Path, custom_message: Option<&str>) -> Result<()> {
 
     let mut store = load_store(repo_path)?;
     store.stashes.insert(0, entry);
-    save_store(repo_path, &store)?;
-
-    // Reset tracked files and the index to HEAD, leaving untracked files alone.
-    restore_snapshot(repo_path, &repo.root, &head, &index_files)?;
-    let mut new_index = Index::new();
-    for (path, hash) in &head {
-        new_index.add(path.clone(), hash.clone());
-    }
-    new_index.save(repo_path)?;
+    let mut tx = Transaction::new(repo_path, "stash push");
+    tx.json(STASH_FILE, &store)?;
+    tx.tree(&head)?;
+    tx.commit()?;
 
     println!("Saved working directory and index state {}", message);
-    Ok(())
-}
-
-/// Restore the index/worktree to `target_files`, deleting tracked paths that
-/// are absent from the target. Untracked paths are not touched.
-fn restore_snapshot(
-    repo_path: &Path,
-    root: &Path,
-    target_files: &BTreeMap<String, String>,
-    current_paths: &BTreeMap<String, String>,
-) -> Result<()> {
-    let mut all_paths: BTreeSet<String> = target_files.keys().cloned().collect();
-    all_paths.extend(current_paths.keys().cloned());
-
-    for path in all_paths {
-        match target_files.get(&path) {
-            Some(blob_hash) => {
-                write_blob_to_worktree(repo_path, root, &path, blob_hash, "stash", None)?;
-            }
-            None => {
-                remove_worktree_path(root, &path)?;
-                prune_empty_parents(root, &path);
-            }
-        }
-    }
     Ok(())
 }
 
@@ -375,7 +351,12 @@ fn disk_hash(root: &Path, rel_path: &str) -> Result<Option<String>> {
     }
 }
 
-fn restore_entry(repo_path: &Path, root: &Path, entry: &StashEntry) -> Result<()> {
+fn restore_entry(
+    repo_path: &Path,
+    root: &Path,
+    entry: &StashEntry,
+    tx: &mut Transaction<'_>,
+) -> Result<()> {
     let base = head_files(repo_path, entry.base_commit.as_deref())?;
     let current_index = Index::load(repo_path)?;
     let current_index_files: BTreeMap<String, String> = current_index
@@ -435,15 +416,7 @@ fn restore_entry(repo_path: &Path, root: &Path, entry: &StashEntry) -> Result<()
     }
 
     for path in &worktree_affected {
-        match entry.worktree_files.get(path) {
-            Some(hash) => {
-                write_blob_to_worktree(repo_path, root, path, hash, "stash-apply", None)?;
-            }
-            None => {
-                remove_worktree_path(root, path)?;
-                prune_empty_parents(root, path);
-            }
-        }
+        tx.file(path, entry.worktree_files.get(path));
     }
 
     let mut updated_index = Index::new();
@@ -460,32 +433,34 @@ fn restore_entry(repo_path: &Path, root: &Path, entry: &StashEntry) -> Result<()
     for path in &index_affected {
         match entry.index_files.get(path) {
             Some(hash) => {
-                validate_object_hash(hash)?;
+                objects::verify(repo_path, "blobs", hash)?;
                 updated_index.add(path.clone(), hash.clone());
             }
             None => updated_index.remove(path),
         }
     }
-    updated_index.save(repo_path)?;
-
-    Ok(())
+    tx.index(&updated_index)
 }
 
 fn apply_stash(repo_path: &Path, selector: Option<&str>, pop: bool) -> Result<()> {
     let repo = Repository::from_path(repo_path)?;
     let repo_path = repo.rusty_dir.as_path();
-    let _lock = repo.lock()?;
+    let _lock = begin(repo_path, Mutation::Normal)?;
 
     let mut store = load_store(repo_path)?;
     let (index, entry) = select_entry(&store, selector, if pop { "pop" } else { "apply" })?;
     let entry = entry.clone();
     let selector_label = format!("stash@{{{}}}", index);
 
-    restore_entry(repo_path, &repo.root, &entry)?;
+    let mut tx = Transaction::new(repo_path, if pop { "stash pop" } else { "stash apply" });
+    restore_entry(repo_path, &repo.root, &entry, &mut tx)?;
 
     if pop {
         store.stashes.remove(index);
-        save_store(repo_path, &store)?;
+        tx.json(STASH_FILE, &store)?;
+    }
+    tx.commit()?;
+    if pop {
         println!("Dropped {} ({})", selector_label, entry.message);
     } else {
         println!("Applied {} ({})", selector_label, entry.message);
@@ -497,7 +472,7 @@ fn apply_stash(repo_path: &Path, selector: Option<&str>, pop: bool) -> Result<()
 fn drop_stash(repo_path: &Path, selector: Option<&str>) -> Result<()> {
     let repo = Repository::from_path(repo_path)?;
     let repo_path = repo.rusty_dir.as_path();
-    let _lock = repo.lock()?;
+    let _lock = begin(repo_path, Mutation::Normal)?;
 
     let mut store = load_store(repo_path)?;
     let (index, message) = {
@@ -513,7 +488,7 @@ fn drop_stash(repo_path: &Path, selector: Option<&str>) -> Result<()> {
 fn clear_stashes(repo_path: &Path) -> Result<()> {
     let repo = Repository::from_path(repo_path)?;
     let repo_path = repo.rusty_dir.as_path();
-    let _lock = repo.lock()?;
+    let _lock = begin(repo_path, Mutation::Normal)?;
 
     let mut store = load_store(repo_path)?;
     let count = store.stashes.len();
@@ -529,18 +504,6 @@ fn clear_stashes(repo_path: &Path) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn split_lines(bytes: &[u8]) -> Vec<String> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    let text = std::str::from_utf8(bytes).unwrap_or("");
-    let mut lines: Vec<String> = text.split('\n').map(|s| s.to_string()).collect();
-    if lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    lines
 }
 
 fn build_stash_diff(repo_path: &Path, entry: &StashEntry) -> Result<Diff> {
@@ -576,7 +539,7 @@ fn build_stash_diff(repo_path: &Path, entry: &StashEntry) -> Result<Diff> {
         {
             files.push(FileDiff {
                 path: path.clone(),
-                status: FileStatus::Binary,
+                status,
                 old_hash: old_hash.cloned(),
                 new_hash: new_hash.cloned(),
                 binary: Some(summarize(&path, old_bytes.as_deref(), new_bytes.as_deref())),
@@ -588,10 +551,8 @@ fn build_stash_diff(repo_path: &Path, entry: &StashEntry) -> Result<Diff> {
             continue;
         }
 
-        let old_lines = split_lines(old_bytes.as_deref().unwrap_or(&[]));
-        let new_lines = split_lines(new_bytes.as_deref().unwrap_or(&[]));
-        let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
-        let new_refs: Vec<&str> = new_lines.iter().map(String::as_str).collect();
+        let old_refs = crate::diff::to_lines(old_bytes.as_deref().unwrap_or_default())?;
+        let new_refs = crate::diff::to_lines(new_bytes.as_deref().unwrap_or_default())?;
 
         let algorithm = effective_algorithm(DiffAlgorithm::Myers, &path, false);
         let differ = resolve(algorithm);

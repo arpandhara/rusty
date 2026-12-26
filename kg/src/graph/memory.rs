@@ -222,6 +222,17 @@ impl MemoryGraph {
         self.graph.edge_weight(idx)
     }
 
+    pub(crate) fn clear_resolved_edges(&mut self) {
+        self.graph.retain_edges(|graph, idx| {
+            !matches!(
+                graph[idx].kind(),
+                crate::model::EdgeKind::Calls
+                    | crate::model::EdgeKind::Imports
+                    | crate::model::EdgeKind::ReturnsType
+            )
+        });
+    }
+
     /// Remove a node and all its incoming and outgoing edges using its `SymbolUri`.
     pub fn remove_node_by_uri(&mut self, uri: &SymbolUri) -> Option<CodeEntityNode> {
         let idx = match self.uri_to_node.remove(uri) {

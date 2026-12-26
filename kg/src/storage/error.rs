@@ -15,6 +15,9 @@ use crate::persistence::CodecError;
 /// path; the indirection is paid only when an error is actually constructed.
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("knowledge graph was opened read-only")]
+    ReadOnly,
+
     #[error("failed to open database: {0}")]
     Open(#[source] Box<redb::DatabaseError>),
 

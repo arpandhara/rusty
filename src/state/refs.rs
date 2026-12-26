@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::path_check::{validate_object_hash, validate_ref_path};
+use crate::path_check::{validate_object_hash, validate_worktree_path};
 use crate::state::index::{fsync_dir_best_effort, write_bytes_atomic};
 use crate::state::repository::Repository;
 
@@ -35,32 +35,23 @@ pub struct ResetRecoveryRecord {
 }
 
 /// Path of the last-reset recovery pointer.
-pub fn recovery_record_path(repo: &Repository) -> PathBuf {
-    repo.rusty_dir
-        .join("refs")
-        .join("recover")
-        .join("last-reset")
+pub fn recovery_record_path(repo: &Repository) -> Result<PathBuf> {
+    crate::path_check::safe_join(&repo.rusty_dir, "refs/recover/last-reset")
 }
 
-/// Validate a ref that reset is allowed to move.
+/// Validate a symbolic HEAD target or local branch.
 pub fn validate_branch_ref(ref_name: &str) -> Result<()> {
     if !ref_name.starts_with("refs/heads/") {
         bail!(
-            "Refusing to update '{}': reset only moves refs/heads/* references",
+            "Refusing to update '{}': expected a refs/heads/* reference",
             ref_name
         );
     }
 
-    validate_ref_path(ref_name).with_context(|| format!("Unsafe ref name '{}'", ref_name))?;
-
-    if ref_name
-        .split('/')
-        .any(|component| component == ".rusty" || component == ".git")
-    {
-        bail!(
-            "Unsafe ref name '{}': targets repository metadata",
-            ref_name
-        );
+    validate_worktree_path(ref_name).with_context(|| format!("Unsafe ref name '{}'", ref_name))?;
+    let short = &ref_name["refs/heads/".len()..];
+    if short.eq_ignore_ascii_case("HEAD") || short.contains(['~', '^']) || short.trim() != short {
+        bail!("Unsafe ref name '{ref_name}': ambiguous revision syntax");
     }
 
     Ok(())
@@ -71,7 +62,7 @@ pub fn ref_file_path(repo: &Repository, ref_name: &str) -> Result<PathBuf> {
     validate_branch_ref(ref_name)?;
 
     let refs_root = repo.rusty_dir.join("refs");
-    let path = repo.rusty_dir.join(ref_name);
+    let path = crate::path_check::safe_join(&repo.rusty_dir, ref_name)?;
 
     if !path.starts_with(&refs_root) {
         bail!("Unsafe ref path '{}'", path.display());
@@ -90,6 +81,7 @@ pub fn read_ref_value(repo: &Repository, ref_name: &str) -> Result<Option<String
             if value.is_empty() {
                 Ok(None)
             } else {
+                validate_object_hash(value)?;
                 Ok(Some(value.to_string()))
             }
         }
@@ -144,7 +136,7 @@ fn prune_empty_ref_dirs(repo: &Repository, ref_file: &Path) {
 
 /// Write detached `HEAD` atomically. `None` writes an empty HEAD (unborn).
 pub fn write_detached_head(repo: &Repository, commit: Option<&str>) -> Result<()> {
-    let path = repo.rusty_dir.join("HEAD");
+    let path = crate::path_check::safe_join(&repo.rusty_dir, "HEAD")?;
 
     match commit {
         Some(hash) => {
@@ -188,7 +180,7 @@ pub fn current_ref_value(repo: &Repository, ref_name: Option<&str>) -> Result<Op
 /// Refuse to point a ref at a commit object that does not exist.
 pub fn ensure_commit_object(repo: &Repository, commit: &str) -> Result<()> {
     validate_object_hash(commit)?;
-    let path = repo.rusty_dir.join("objects").join("commits").join(commit);
+    let path = crate::path_check::safe_join(&repo.rusty_dir, &format!("objects/commits/{commit}"))?;
 
     if !path.is_file() {
         bail!(
@@ -197,12 +189,12 @@ pub fn ensure_commit_object(repo: &Repository, commit: &str) -> Result<()> {
         );
     }
 
-    Ok(())
+    crate::objects::verify(&repo.rusty_dir, "commits", commit)
 }
 
 /// Persist the recovery pointer atomically.
 pub fn write_recovery_record(repo: &Repository, record: &ResetRecoveryRecord) -> Result<()> {
-    let path = recovery_record_path(repo);
+    let path = recovery_record_path(repo)?;
     let data =
         serde_json::to_vec_pretty(record).context("Failed to serialize reset recovery record")?;
     write_bytes_atomic(&path, &data)
@@ -211,7 +203,7 @@ pub fn write_recovery_record(repo: &Repository, record: &ResetRecoveryRecord) ->
 /// Read and validate the recovery pointer. Returns `None` when no ref-moving
 /// reset has completed.
 pub fn read_recovery_record(repo: &Repository) -> Result<Option<ResetRecoveryRecord>> {
-    let path = recovery_record_path(repo);
+    let path = recovery_record_path(repo)?;
     let data = match fs::read(&path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -289,16 +281,10 @@ mod tests {
         (tmp, repo)
     }
 
-    fn commit_hash(seed: u8) -> String {
-        format!("{:02x}", seed).repeat(32)
-    }
-
-    fn write_commit_object(repo: &Repository, hash: &str) {
-        fs::write(
-            repo.rusty_dir.join("objects").join("commits").join(hash),
-            b"{}",
-        )
-        .unwrap();
+    fn write_commit_object(repo: &Repository, seed: u8) -> String {
+        let data =
+            serde_json::json!({"tree":"a".repeat(64),"parents":[],"message":seed.to_string()});
+        crate::objects::publish(&repo.rusty_dir, "commits", data.to_string().as_bytes()).unwrap()
     }
 
     #[test]
@@ -313,8 +299,7 @@ mod tests {
     #[test]
     fn writes_and_reads_attached_ref() {
         let (_tmp, repo) = fixture();
-        let hash = commit_hash(0xaa);
-        write_commit_object(&repo, &hash);
+        let hash = write_commit_object(&repo, 0xaa);
 
         write_ref_value(&repo, "refs/heads/main", Some(&hash)).unwrap();
         assert_eq!(
@@ -330,8 +315,7 @@ mod tests {
     #[test]
     fn deletes_nested_ref_and_prunes_directories() {
         let (_tmp, repo) = fixture();
-        let hash = commit_hash(0xbb);
-        write_commit_object(&repo, &hash);
+        let hash = write_commit_object(&repo, 0xbb);
 
         write_ref_value(&repo, "refs/heads/feature/topic", Some(&hash)).unwrap();
         assert!(repo.rusty_dir.join("refs/heads/feature/topic").exists());
@@ -344,8 +328,7 @@ mod tests {
     #[test]
     fn writes_and_reads_detached_head() {
         let (_tmp, repo) = fixture();
-        let hash = commit_hash(0xcc);
-        write_commit_object(&repo, &hash);
+        let hash = write_commit_object(&repo, 0xcc);
 
         write_detached_head(&repo, Some(&hash)).unwrap();
         assert_eq!(repo.head_commit().unwrap(), Some(hash));
@@ -357,10 +340,8 @@ mod tests {
     #[test]
     fn recovery_record_round_trips() {
         let (_tmp, repo) = fixture();
-        let from = commit_hash(0x01);
-        let to = commit_hash(0x02);
-        write_commit_object(&repo, &from);
-        write_commit_object(&repo, &to);
+        let from = write_commit_object(&repo, 1);
+        let to = write_commit_object(&repo, 2);
 
         let record = ResetRecoveryRecord {
             schema_version: RESET_RECOVERY_SCHEMA_VERSION,
@@ -384,7 +365,7 @@ mod tests {
             timestamp_unix_ms: 42,
             ref_name: Some("refs/heads/main".to_string()),
             from_commit: None,
-            to_commit: commit_hash(0x03),
+            to_commit: "03".repeat(32),
         };
 
         write_recovery_record(&repo, &record).unwrap();
@@ -394,10 +375,8 @@ mod tests {
     #[test]
     fn restores_attached_ref_from_record() {
         let (_tmp, repo) = fixture();
-        let from = commit_hash(0x04);
-        let to = commit_hash(0x05);
-        write_commit_object(&repo, &from);
-        write_commit_object(&repo, &to);
+        let from = write_commit_object(&repo, 4);
+        let to = write_commit_object(&repo, 5);
         write_ref_value(&repo, "refs/heads/main", Some(&to)).unwrap();
 
         let record = ResetRecoveryRecord {
@@ -419,8 +398,7 @@ mod tests {
     #[test]
     fn restores_unborn_attached_ref_by_deleting_it() {
         let (_tmp, repo) = fixture();
-        let to = commit_hash(0x06);
-        write_commit_object(&repo, &to);
+        let to = write_commit_object(&repo, 6);
         write_ref_value(&repo, "refs/heads/main", Some(&to)).unwrap();
 
         let record = ResetRecoveryRecord {

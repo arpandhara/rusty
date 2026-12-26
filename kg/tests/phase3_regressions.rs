@@ -65,7 +65,10 @@ fn assert_indices_match_scans(store: &GraphStore) {
             .cloned()
             .collect();
         expected_file.sort_by(|left, right| left.uri().as_str().cmp(right.uri().as_str()));
-        assert_eq!(store.nodes_for_file(node.file_path()).unwrap(), expected_file);
+        assert_eq!(
+            store.nodes_for_file(node.file_path()).unwrap(),
+            expected_file
+        );
 
         let mut expected_name: Vec<CodeEntityNode> = nodes
             .iter()
@@ -142,12 +145,27 @@ fn f1_secondary_indices_stay_consistent_after_updates() {
         "pub fn f0() -> u32 { g0() }\npub fn g0() -> u32 { 0 }\npub fn added_symbol() {}\n",
     );
     engine.update_file("src/mod_0.rs").unwrap();
-    assert_eq!(engine.store().nodes_by_name("added_symbol").unwrap().len(), 1);
+    assert_eq!(
+        engine.store().nodes_by_name("added_symbol").unwrap().len(),
+        1
+    );
     assert_indices_match_scans(engine.store());
 
     engine.remove_file("src/mod_1.rs").unwrap();
-    assert!(engine.store().nodes_for_file("src/mod_1.rs").unwrap().is_empty());
-    assert!(engine.store().edges_touching_file("src/mod_1.rs").unwrap().is_empty());
+    assert!(
+        engine
+            .store()
+            .nodes_for_file("src/mod_1.rs")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        engine
+            .store()
+            .edges_touching_file("src/mod_1.rs")
+            .unwrap()
+            .is_empty()
+    );
     assert_indices_match_scans(engine.store());
     drop(engine);
 
@@ -160,8 +178,7 @@ fn f1_secondary_indices_stay_consistent_after_updates() {
 
 #[test]
 fn f6_compressed_records_roundtrip_through_store() {
-    const STORED_NODES: redb::TableDefinition<&str, &[u8]> =
-        redb::TableDefinition::new("kg.nodes");
+    const STORED_NODES: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("kg.nodes");
     use kg::{NodeKind, SourceSpan, SymbolUri};
     use redb::ReadableTable;
 
@@ -170,17 +187,10 @@ fn f6_compressed_records_roundtrip_through_store() {
     let repeated = "repeated_signature_segment_".repeat(64);
     let kind = NodeKind::Function;
     let uri = SymbolUri::new("repo", "src/a.rs", None, "load", kind.default_uri_suffix()).unwrap();
-    let node = CodeEntityNode::try_new(
-        uri,
-        "load",
-        kind,
-        "src/a.rs",
-        "rust",
-        SourceSpan::zero(),
-    )
-    .unwrap()
-    .with_signature(repeated.clone())
-    .with_docstring(repeated);
+    let node = CodeEntityNode::try_new(uri, "load", kind, "src/a.rs", "rust", SourceSpan::zero())
+        .unwrap()
+        .with_signature(repeated.clone())
+        .with_docstring(repeated);
     let expected = node.clone();
 
     let store = GraphStore::open(&graph_path).unwrap();
@@ -252,7 +262,7 @@ fn f2_f5_store_backed_queries_and_streaming_export_match_memory() {
     let mem_file_nodes = writer.query().nodes_for_file("src/main.rs").unwrap();
     let mem_exports: Vec<_> = export_cases
         .iter()
-        .map(|options| writer.query().export(options.clone()))
+        .map(|options| writer.query().export(options.clone()).unwrap())
         .collect();
     drop(writer);
 
@@ -313,7 +323,7 @@ fn f2_f5_store_backed_queries_and_streaming_export_match_memory() {
     assert!(!readonly.graph_loaded());
     assert!(!query.memory_graph_loaded());
     drop(query);
-    let graph = readonly.graph();
+    let graph = readonly.graph().unwrap();
     assert!(readonly.graph_loaded());
     assert_eq!(graph.node_count(), stats.total_nodes);
     assert_eq!(graph.edge_count(), stats.total_edges);
@@ -348,7 +358,10 @@ fn mcp_diff_impact_reports_fewer_nodes_than_full_blast_radius() {
     let full_structured = full.structured.expect("blast radius JSON");
     let full_report = &full_structured["report"];
     let full_nodes = full_report["direct_callers"].as_array().unwrap().len()
-        + full_report["transitive_dependents"].as_array().unwrap().len();
+        + full_report["transitive_dependents"]
+            .as_array()
+            .unwrap()
+            .len();
     assert!(full_nodes >= 8, "expected hub dependents, got {full_nodes}");
 
     let diff = kg::mcp::tools::call(
@@ -364,7 +377,10 @@ fn mcp_diff_impact_reports_fewer_nodes_than_full_blast_radius() {
     let diff_structured = diff.structured.expect("diff impact JSON");
     let diff_report = &diff_structured["report"];
     let diff_nodes = diff_report["direct_callers"].as_array().unwrap().len()
-        + diff_report["transitive_dependents"].as_array().unwrap().len();
+        + diff_report["transitive_dependents"]
+            .as_array()
+            .unwrap()
+            .len();
     assert_eq!(
         diff_report["roots"].as_array().unwrap().len(),
         1,
@@ -378,44 +394,111 @@ fn mcp_diff_impact_reports_fewer_nodes_than_full_blast_radius() {
 }
 
 #[test]
-fn mcp_query_retries_through_transient_writer_lock() {
-    use std::sync::{Arc, Barrier};
-    use std::thread;
-    use std::time::Duration;
-
+fn unchanged_callers_relink_across_reopen_ambiguity_and_removal() {
     let directory = tempdir().unwrap();
-    write_file(directory.path(), "src/lib.rs", "pub fn save() {}\n");
-    kg::init_kg_repository(directory.path()).unwrap();
-    let mut engine = Engine::open(directory.path()).unwrap();
+    let root = directory.path();
+    write_file(
+        root,
+        "src/main.rs",
+        "use crate::z::save as write;\nfn caller() { write(); later(); }\n",
+    );
+    let mut engine = Engine::open(root).unwrap();
     engine.index_repository().unwrap();
     drop(engine);
+    for (path, source) in [
+        ("src/a.rs", Some("pub fn save() {}\npub fn later() {}\n")),
+        ("src/z.rs", Some("pub fn save() {}\npub fn later() {}\n")),
+        ("src/a.rs", None),
+        ("src/z.rs", Some("pub fn renamed() {}\n")),
+    ] {
+        let mut engine = Engine::open(root).unwrap();
+        if let Some(source) = source {
+            write_file(root, path, source);
+            engine.update_file_content(path, source).unwrap();
+        } else {
+            fs::remove_file(root.join(path)).unwrap();
+            engine.remove_file(path).unwrap();
+        }
+        drop(engine);
+        let engine = Engine::open_readonly(root, EngineConfig::default()).unwrap();
+        let mut clean = Engine::open_with_config(
+            root,
+            EngineConfig {
+                store_dir: root.join(".kg/clean"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        clean.index_repository().unwrap();
+        assert_eq!(
+            graph_snapshot(&engine),
+            graph_snapshot(&clean),
+            "{path}: {source:?}"
+        );
+        assert_indices_match_scans(engine.store());
+    }
+}
 
-    // Hold the exclusive writer lock while an MCP query starts. The query must
-    // retry and succeed once the short-lived writer releases the lock instead
-    // of surfacing StoreBusy.
-    let writer = Engine::open(directory.path()).unwrap();
-    let barrier = Arc::new(Barrier::new(2));
-    let thread_barrier = Arc::clone(&barrier);
-    let root = directory.path().to_path_buf();
-    let handle = thread::spawn(move || {
-        let mut snapshot = kg::mcp::Snapshot::new(&root, ".kg").unwrap();
-        thread_barrier.wait();
-        snapshot
-            .with_query(|query, _, _, _| {
-                assert!(query.is_store_backed());
-                query
-                    .overview(OverviewOptions::default())
-                    .unwrap()
-                    .nodes
-            })
-            .unwrap()
-    });
-
-    barrier.wait();
-    thread::sleep(Duration::from_millis(120));
+#[test]
+fn readonly_handles_are_concurrent_non_mutating_and_fallible() {
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    assert!(Engine::open_readonly(root, Default::default()).is_err());
+    assert!(!root.join(".kg").exists());
+    let writer = Engine::open(root).unwrap();
+    let path = writer.store_path();
     drop(writer);
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(redb::TableDefinition::<&str, &[u8]>::new("kg.nodes"))
+            .unwrap()
+            .insert("bad", b"invalid".as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    let before = fs::read(&path).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut first = Engine::open_readonly(root, Default::default()).unwrap();
+    let second = Engine::open_readonly(root, Default::default()).unwrap();
+    assert!(first.index_repository().is_err());
+    assert!(first.store().set_stale(true).is_err());
+    assert!(first.store().write_batch(&kg::WriteBatch::new()).is_err());
+    assert!(first.graph().is_err());
+    assert!(second.stats().is_err());
+    assert!(second.query().graph().is_err());
+    assert!(second.query().export(Default::default()).is_err());
+    drop((first, second));
+    assert_eq!(before, fs::read(&path).unwrap());
+    assert_eq!(modified, fs::metadata(&path).unwrap().modified().unwrap());
+}
 
-    assert!(handle.join().unwrap() >= 1);
+#[test]
+fn mcp_query_recovers_after_busy_and_reads_the_published_generation() {
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    write_file(root, "src/lib.rs", "pub fn save() {}\n");
+    kg::init_kg_repository(root).unwrap();
+    Engine::open(root).unwrap().index_repository().unwrap();
+    let mut snapshot = kg::mcp::Snapshot::new(root, ".kg").unwrap();
+    let before = snapshot
+        .with_query(|_, _, state, _| state.to_owned())
+        .unwrap();
+    let mut writer = Engine::open(root).unwrap();
+    assert!(matches!(
+        snapshot.with_query(|_, _, _, _| ()),
+        Err(kg::mcp::SnapshotError::Busy)
+    ));
+    write_file(root, "src/other.rs", "pub fn another() {}\n");
+    writer.index_repository().unwrap();
+    drop(writer);
+    snapshot
+        .with_query(|query, _, state, _| {
+            assert!(query.is_store_backed());
+            assert_ne!(state, before);
+            assert!(query.resolve_symbol("another").is_ok());
+        })
+        .unwrap();
 }
 
 #[test]

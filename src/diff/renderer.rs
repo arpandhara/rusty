@@ -136,8 +136,7 @@ fn render_unified_file(color: bool, out: &mut dyn Write, file: &FileDiff) -> io:
     writeln!(out, "+++ {}", new_hdr)?;
 
     if let Some(binary) = &file.binary {
-        render_binary_unified(color, out, binary);
-        return Ok(());
+        return render_binary(out, binary);
     }
 
     if let Some(semantic) = &file.semantic {
@@ -160,14 +159,16 @@ fn render_unified_file(color: bool, out: &mut dyn Write, file: &FileDiff) -> io:
                 LineType::Add => green(color, "+"),
                 LineType::Delete => red(color, "-"),
             };
-            writeln!(out, "{prefix}{}", escape_newlines(&line.content))?;
+            writeln!(out, "{prefix}{}", line.content)?;
+            if !line.terminated {
+                writeln!(out, "\\ No newline at end of file")?;
+            }
         }
     }
     Ok(())
 }
 
-fn render_binary_unified(color: bool, out: &mut dyn Write, binary: &BinarySummary) {
-    let _ = color;
+fn render_binary(out: &mut dyn Write, binary: &BinarySummary) -> io::Result<()> {
     let old = binary
         .old_size
         .map(|s| s.to_string())
@@ -176,11 +177,11 @@ fn render_binary_unified(color: bool, out: &mut dyn Write, binary: &BinarySummar
         .new_size
         .map(|s| s.to_string())
         .unwrap_or_else(|| "-".to_string());
-    let _ = writeln!(
+    writeln!(
         out,
         "Binary files {} and {} differ ({} bytes vs {} bytes)",
         binary.path, binary.path, old, new
-    );
+    )
 }
 
 /// Symbols that own a hunk's changed lines, formatted for a `@@` header suffix.
@@ -269,7 +270,7 @@ impl Renderer for SideBySideRenderer {
         for file in &diff.files {
             render_sbs_header(self.color, out, file)?;
             if let Some(binary) = &file.binary {
-                render_binary_sbs(self.color, out, binary);
+                render_binary(out, binary)?;
                 continue;
             }
             render_sbs_file(self.color, out, width, file)?;
@@ -303,23 +304,6 @@ fn render_sbs_header(color: bool, out: &mut dyn Write, file: &FileDiff) -> io::R
     writeln!(out, "--- {}", old_label)?;
     writeln!(out, "+++ {}", new_label)?;
     Ok(())
-}
-
-fn render_binary_sbs(color: bool, out: &mut dyn Write, binary: &BinarySummary) {
-    let _ = color;
-    let old = binary
-        .old_size
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "-".into());
-    let new = binary
-        .new_size
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "-".into());
-    let _ = writeln!(
-        out,
-        "Binary files {} and {} differ ({} bytes vs {} bytes)",
-        binary.path, binary.path, old, new
-    );
 }
 
 fn render_sbs_file(
@@ -375,26 +359,28 @@ fn render_sbs_file(
                 ),
                 LineType::Add => (
                     green(color, "+"),
-                    String::new(),
+                    " ".repeat(width),
                     truncate(&line.content, width),
                 ),
                 LineType::Delete => (
                     red(color, "-"),
                     truncate(&line.content, width),
-                    String::new(),
+                    " ".repeat(width),
                 ),
             };
 
             writeln!(
                 out,
-                "{old_txt} {marker} {left:<width$} | {right:<width$} {new_txt}",
+                "{old_txt} {marker} {left} | {right} {new_txt}",
                 old_txt = old_txt,
                 marker = marker,
                 left = left_content,
                 right = right_content,
-                new_txt = new_txt,
-                width = width
+                new_txt = new_txt
             )?;
+            if !line.terminated {
+                writeln!(out, "\\ No newline at end of file")?;
+            }
 
             match line.r#type {
                 LineType::Context => {
@@ -410,12 +396,25 @@ fn render_sbs_file(
 }
 
 fn truncate(s: &str, width: usize) -> String {
-    let s = escape_newlines(s);
-    if s.len() > width {
-        format!("{}\u{2026}", &s[..width - 1])
-    } else {
-        s
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let mut s = escape_newlines(s).replace('\t', "    ");
+    if width == 0 {
+        return String::new();
     }
+    if s.width() > width {
+        let mut used = 0;
+        for (idx, cluster) in s.grapheme_indices(true) {
+            used += cluster.width();
+            if used >= width {
+                s.truncate(idx);
+                s.push('…');
+                break;
+            }
+        }
+    }
+    s.push_str(&" ".repeat(width.saturating_sub(s.width())));
+    s
 }
 
 // ============================================================================
@@ -488,7 +487,7 @@ impl Renderer for NumstatRenderer {
             return Ok(());
         }
         for file in &diff.files {
-            if matches!(file.status, FileStatus::Binary) {
+            if file.binary.is_some() {
                 writeln!(out, "-\t-\t{}", file.path)?;
             } else {
                 writeln!(
@@ -530,12 +529,14 @@ mod tests {
                         DiffLine {
                             r#type: LineType::Delete,
                             content: "old".to_string(),
+                            terminated: true,
                             old_lineno: Some(1),
                             new_lineno: None,
                         },
                         DiffLine {
                             r#type: LineType::Add,
                             content: "new".to_string(),
+                            terminated: true,
                             old_lineno: None,
                             new_lineno: Some(1),
                         },

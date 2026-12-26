@@ -5,7 +5,7 @@
 //! gate catches panics and hangs without requiring a nightly toolchain or a
 //! long-running fuzzer.
 
-use kg::mcp::protocol::{MAX_REQUEST_BYTES, parse_request};
+use kg::mcp::protocol::{MAX_REQUEST_BYTES, parse_request, read_frame};
 use kg::{
     CodeEdge, CodeEntityNode, EdgeKind, NodeKind, SourceSpan, SymbolUri, decode_record,
     encode_record, parse_changed_paths, parse_git_status,
@@ -118,6 +118,16 @@ fn uri_and_vcs_parsers_survive_random_text() {
 
 #[test]
 fn mcp_framing_survives_random_and_mutated_requests() {
+    fn exercise(input: &[u8], chunk: usize) {
+        let mut reader = std::io::BufReader::with_capacity(chunk, input);
+        let mut frame = Vec::new();
+        while let Some(result) = read_frame(&mut reader, &mut frame).unwrap() {
+            result.unwrap();
+            if let Ok(text) = std::str::from_utf8(&frame) {
+                let _ = parse_request(text);
+            }
+        }
+    }
     let mut rng = Rng::new(0xfeed_face_cafe_1234);
     let templates = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
@@ -129,23 +139,25 @@ fn mcp_framing_survives_random_and_mutated_requests() {
 
     for _ in 0..4_000 {
         let bytes = rng.bytes(512);
-        let text = String::from_utf8_lossy(&bytes);
-        let _ = parse_request(&text);
+        exercise(&bytes, 1 + rng.below(128));
 
         let mut mutated = templates[rng.below(templates.len())].as_bytes().to_vec();
         if !mutated.is_empty() {
             let index = rng.below(mutated.len());
             mutated[index] = rng.next() as u8;
         }
-        let text = String::from_utf8_lossy(&mutated);
-        let _ = parse_request(&text);
+        exercise(&mutated, 1 + rng.below(128));
     }
 
-    // A request larger than the framing limit must still parse (the server
-    // enforces the line limit before calling this function) without panicking.
+    // Even valid JSON must be rejected by the transport above the limit.
     let oversized = format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"x","params":{{"pad":"{}"}}}}"#,
         "a".repeat(MAX_REQUEST_BYTES)
     );
-    let _ = parse_request(&oversized);
+    assert!(
+        read_frame(&mut oversized.as_bytes(), &mut Vec::new())
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
 }

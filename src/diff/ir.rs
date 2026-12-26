@@ -12,13 +12,15 @@ use serde::Serialize;
 ///
 /// Bump this when a field is removed, renamed, or changes meaning. Additive
 /// fields (for example `semantic`) do not require a bump.
-pub const DIFF_SCHEMA_VERSION: u32 = 1;
+pub const DIFF_SCHEMA_VERSION: u32 = 2;
 
 /// A single line within a hunk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffLine {
     pub r#type: LineType,
     pub content: String,
+    /// Whether this line ended in LF. A preceding CR remains in `content`.
+    pub terminated: bool,
     /// Line number in the old file (1-based), or `None` for pure additions.
     pub old_lineno: Option<usize>,
     /// Line number in the new file (1-based), or `None` for pure deletions.
@@ -59,7 +61,6 @@ pub enum FileStatus {
     Deleted,
     Modified,
     Renamed { from: String },
-    Binary,
 }
 
 /// Summary for a binary file (never emitted as raw bytes to a TTY).

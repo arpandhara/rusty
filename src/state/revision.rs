@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::commit::{Commit, get_commit};
+use crate::path_check::{safe_join, validate_object_hash, validate_ref_path};
 use crate::repository::get_head_commit;
 
 /// Information about a resolved revision expression.
@@ -166,12 +167,13 @@ fn parse_modifiers(input: &str) -> Result<(String, Vec<Modifier>)> {
 }
 
 fn resolve_base_commit(repo_path: &Path, base: &str) -> Result<(String, Option<String>)> {
+    validate_ref_path(base).context("Unsafe revision")?;
     if base.eq_ignore_ascii_case("HEAD") {
         let head_commit = get_head_commit(repo_path)?.ok_or_else(|| {
             anyhow::anyhow!("HEAD does not point to any commit (unborn branch or empty repository)")
         })?;
 
-        let head_path = repo_path.join("HEAD");
+        let head_path = safe_join(repo_path, "HEAD")?;
         let ref_name = if head_path.exists() {
             let content = fs::read_to_string(&head_path)?;
             content
@@ -186,41 +188,22 @@ fn resolve_base_commit(repo_path: &Path, base: &str) -> Result<(String, Option<S
     }
 
     // Check local branch refs: refs/heads/<base> or just <base>
-    let local_ref_path = if base.starts_with("refs/heads/") {
-        repo_path.join(base)
+    let candidates = if base.starts_with("refs/heads/") || base.starts_with("refs/remotes/") {
+        vec![base.to_owned()]
+    } else if base.starts_with("refs/") {
+        bail!("Unsupported ref namespace: {base}");
     } else {
-        repo_path.join("refs").join("heads").join(base)
+        vec![format!("refs/heads/{base}"), format!("refs/remotes/{base}")]
     };
-
-    if local_ref_path.is_file() {
-        let hash = fs::read_to_string(&local_ref_path)?.trim().to_string();
-        if !hash.is_empty() {
-            let canonical_ref = if base.starts_with("refs/heads/") {
-                base.to_string()
-            } else {
-                format!("refs/heads/{}", base)
-            };
-            return Ok((hash, Some(canonical_ref)));
+    for name in candidates {
+        if name.starts_with("refs/heads/") {
+            super::refs::validate_branch_ref(&name)?;
         }
-    }
-
-    // Check remote refs: refs/remotes/<base> or origin/<branch>
-    let remote_ref_path = if base.starts_with("refs/remotes/") {
-        repo_path.join(base)
-    } else if let Some(stripped) = base.strip_prefix("origin/") {
-        repo_path
-            .join("refs")
-            .join("remotes")
-            .join("origin")
-            .join(stripped)
-    } else {
-        repo_path.join("refs").join("remotes").join(base)
-    };
-
-    if remote_ref_path.is_file() {
-        let hash = fs::read_to_string(&remote_ref_path)?.trim().to_string();
-        if !hash.is_empty() {
-            return Ok((hash, None));
+        let path = safe_join(repo_path, &name)?;
+        if path.is_file() {
+            let hash = fs::read_to_string(path)?.trim().to_string();
+            validate_object_hash(&hash)?;
+            return Ok((hash, name.starts_with("refs/heads/").then_some(name)));
         }
     }
 
@@ -241,7 +224,7 @@ fn is_valid_hex(s: &str) -> bool {
 }
 
 fn find_commit_by_hash_or_prefix(repo_path: &Path, prefix: &str) -> Result<String> {
-    let commits_dir = repo_path.join("objects").join("commits");
+    let commits_dir = safe_join(repo_path, "objects/commits")?;
     if !commits_dir.is_dir() {
         bail!("Commit objects directory not found");
     }
@@ -266,7 +249,10 @@ fn find_commit_by_hash_or_prefix(repo_path: &Path, prefix: &str) -> Result<Strin
     for entry in fs::read_dir(&commits_dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(prefix) {
+        if name.starts_with(prefix)
+            && validate_object_hash(&name).is_ok()
+            && entry.file_type()?.is_file()
+        {
             matches.push(name);
         }
     }

@@ -22,8 +22,23 @@ impl Repository {
         loop {
             let rusty_dir = current_dir.join(".rusty");
 
+            if rusty_dir.is_symlink() {
+                anyhow::bail!("Repository metadata directory cannot be a symlink");
+            }
             if rusty_dir.is_dir() {
-                return Self::from_path(&rusty_dir);
+                let marker = crate::path_check::safe_join(&rusty_dir, "format")?;
+                if marker.try_exists()? {
+                    anyhow::ensure!(
+                        fs::read(marker)? == crate::repository::FORMAT,
+                        "Unsupported Rusty repository format"
+                    );
+                    return Self::from_path(&rusty_dir);
+                }
+                // Legacy repositories have no format marker. Do not mistake
+                // the user's ~/.rusty credentials directory for a repository.
+                if rusty_dir.join("objects").is_dir() && rusty_dir.join("refs").is_dir() {
+                    return Self::from_path(&rusty_dir);
+                }
             }
 
             if !current_dir.pop() {
@@ -36,6 +51,9 @@ impl Repository {
 
     /// Construct a `Repository` context from the `.rusty` directory path.
     pub fn from_path(rusty_dir: &Path) -> Result<Self> {
+        if rusty_dir.is_symlink() {
+            anyhow::bail!("Repository metadata directory cannot be a symlink");
+        }
         let canonical_rusty = rusty_dir.canonicalize()?;
         let canonical_root = canonical_rusty
             .parent()
@@ -65,10 +83,8 @@ impl Repository {
 
     /// Check whether crash recovery is active (an unfinished operation journal exists).
     pub fn is_recovery_active(&self) -> bool {
-        self.rusty_dir
-            .join("operations")
-            .join("active.json")
-            .exists()
+        self.rusty_dir.join("operations/active.json").exists()
+            || self.rusty_dir.join(super::transaction::ACTIVE).exists()
     }
 
     /// Resolve HEAD commit hash, if any.
@@ -79,13 +95,14 @@ impl Repository {
     /// Read HEAD contents: returns `Some(ref_name)` if symbolic (e.g. "refs/heads/main"),
     /// or `None` if detached or unborn.
     pub fn current_symbolic_ref(&self) -> Result<Option<String>> {
-        let head_path = self.rusty_dir.join("HEAD");
+        let head_path = crate::path_check::safe_join(&self.rusty_dir, "HEAD")?;
         if !head_path.exists() {
             return Ok(None);
         }
         let content = fs::read_to_string(&head_path)?;
         let content = content.trim();
         if let Some(branch_ref) = content.strip_prefix("ref: ") {
+            crate::state::refs::validate_branch_ref(branch_ref.trim())?;
             Ok(Some(branch_ref.trim().to_string()))
         } else {
             Ok(None)

@@ -5,10 +5,14 @@ use std::path::Path;
 use crate::repository::get_head_commit;
 
 pub fn create_branch(repo_path: &Path, branch_name: &str) -> Result<()> {
+    let _guard = crate::state::lock::begin(repo_path, crate::state::lock::Mutation::Normal)?;
     let head_commit = get_head_commit(repo_path)?
         .ok_or_else(|| anyhow::anyhow!("Cannot create branch: no commits yet"))?;
 
-    let branch_path = repo_path.join("refs").join("heads").join(branch_name);
+    let name = format!("refs/heads/{branch_name}");
+    crate::state::refs::validate_branch_ref(&name)?;
+    let branch_path = crate::path_check::safe_join(repo_path, &name)?;
+    crate::objects::verify(repo_path, "commits", &head_commit)?;
 
     if branch_path.exists() {
         anyhow::bail!("Branch '{}' already exists", branch_name);
@@ -18,7 +22,7 @@ pub fn create_branch(repo_path: &Path, branch_name: &str) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
 
-    fs::write(branch_path, head_commit)?;
+    crate::state::index::write_bytes_atomic(&branch_path, head_commit.as_bytes())?;
 
     println!("Created branch '{}'", branch_name);
 
@@ -30,7 +34,7 @@ pub fn create_branch(repo_path: &Path, branch_name: &str) -> Result<()> {
 // ============================================================
 
 pub fn list_branches(repo_path: &Path, remote: bool, all: bool) -> Result<()> {
-    let head = fs::read_to_string(repo_path.join("HEAD")).unwrap_or_default();
+    let head = fs::read_to_string(crate::path_check::safe_join(repo_path, "HEAD")?)?;
 
     let current_branch = head.strip_prefix("ref: refs/heads/").unwrap_or("").trim();
 
@@ -58,7 +62,7 @@ pub fn list_branches(repo_path: &Path, remote: bool, all: bool) -> Result<()> {
 // ============================================================
 
 fn list_local_branches(repo_path: &Path, current_branch: &str) -> Result<()> {
-    let heads_path = repo_path.join("refs").join("heads");
+    let heads_path = crate::path_check::safe_join(repo_path, "refs/heads")?;
 
     if !heads_path.exists() {
         return Ok(());
@@ -86,7 +90,7 @@ fn list_local_branches(repo_path: &Path, current_branch: &str) -> Result<()> {
 // ============================================================
 
 fn list_remote_branches(repo_path: &Path) -> Result<()> {
-    let remote_path = repo_path.join("refs").join("remotes").join("origin");
+    let remote_path = crate::path_check::safe_join(repo_path, "refs/remotes/origin")?;
 
     if !remote_path.exists() {
         return Ok(());
@@ -114,9 +118,9 @@ fn collect_branch_files(root: &Path, current: &Path, branches: &mut Vec<String>)
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_dir() {
+        if entry.file_type()?.is_dir() {
             collect_branch_files(root, &path, branches)?;
-        } else if path.is_file() {
+        } else if entry.file_type()?.is_file() {
             let relative = path
                 .strip_prefix(root)?
                 .to_string_lossy()

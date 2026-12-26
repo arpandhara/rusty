@@ -32,25 +32,10 @@ mod tui;
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Commands};
-use std::env;
 use std::path::PathBuf;
 
 fn find_repo_path() -> Result<PathBuf> {
-    let mut current_dir = env::current_dir()?;
-
-    loop {
-        let repo_path = current_dir.join(".rusty");
-
-        if repo_path.is_dir() {
-            return Ok(repo_path);
-        }
-
-        if !current_dir.pop() {
-            break;
-        }
-    }
-
-    anyhow::bail!("Not a rusty repository");
+    Ok(state::Repository::discover()?.rusty_dir)
 }
 
 /// Run the shared CLI for both `rusty` and `rty`.
@@ -82,6 +67,7 @@ pub fn run() -> Result<()> {
 
         Commands::HashObject { file } => {
             let repo_path = find_repo_path()?;
+            let _guard = state::lock::begin(&repo_path, state::lock::Mutation::Normal)?;
 
             let hash = objects::hash_objects(&PathBuf::from(file), &repo_path)?;
 
@@ -110,6 +96,7 @@ pub fn run() -> Result<()> {
 
         Commands::WriteTree => {
             let repo_path = find_repo_path()?;
+            let _guard = state::lock::begin(&repo_path, state::lock::Mutation::Stage)?;
 
             let hash = tree::write_tree(&repo_path)?;
 
@@ -354,6 +341,13 @@ pub fn run() -> Result<()> {
             let repo = state::Repository::discover()?;
 
             match command {
+                cli::RecoverCommands::Operation => {
+                    if let Some(outcome) = state::operation::recover_if_needed(&repo)? {
+                        println!("Recovery: {outcome}.");
+                    } else {
+                        state::transaction::recover(&repo)?;
+                    }
+                }
                 cli::RecoverCommands::Reset { dry_run, json, yes } => {
                     reset::recover::run_recover_reset(
                         &repo,
@@ -412,8 +406,26 @@ pub fn run() -> Result<()> {
 
             let repo_path = find_repo_path()?;
 
+            let _guard = match &command {
+                cli::GraphCommands::Init
+                | cli::GraphCommands::Backup
+                | cli::GraphCommands::Recover
+                | cli::GraphCommands::Rebuild
+                | cli::GraphCommands::Index { .. }
+                | cli::GraphCommands::Update { .. }
+                | cli::GraphCommands::Remove { .. }
+                | cli::GraphCommands::Hook { .. } => Some(state::lock::begin(
+                    &repo_path,
+                    state::lock::Mutation::Normal,
+                )?),
+                _ => None,
+            };
             match command {
                 cli::GraphCommands::Init => codegraph::run_graph_init(&repo_path)?,
+                cli::GraphCommands::Verify
+                | cli::GraphCommands::Backup
+                | cli::GraphCommands::Recover
+                | cli::GraphCommands::Rebuild => codegraph::maintenance(&repo_path, command)?,
                 cli::GraphCommands::Status { stats, json } => {
                     codegraph::run_status(&repo_path, stats, json)?
                 }

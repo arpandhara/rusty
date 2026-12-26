@@ -1,7 +1,4 @@
-//! # Code Knowledge Graph (`kg`)
-//!
-//! An ultra-fast, zero-daemon, deterministic code intelligence engine designed to
-//! parse, index, and query multi-language codebases at structural and semantic levels.
+#![doc = include_str!("../README.md")]
 
 pub mod engine;
 pub mod graph;
